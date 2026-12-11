@@ -84,6 +84,16 @@ struct DummyState {
     ended_sent: bool,
 }
 
+/// One running mpv stream plus what is needed to retry it anonymously.
+struct MpvStream {
+    handle: MpvHandle,
+    events: mpsc::Receiver<MpvEvent>,
+    url: String,
+    /// This spawn used the configured session, so a refusal can be retried
+    /// anonymously for public videos.
+    retry_anonymous: bool,
+}
+
 /// The playback backend owned by the app.
 pub struct Player {
     cmd_tx: Option<mpsc::Sender<Command>>,
@@ -93,6 +103,8 @@ pub struct Player {
     current: Mutex<Option<Track>>,
     has_output: bool,
     out_label: String,
+    /// Active mpv stream, if remote playback is in use.
+    mpv: Mutex<Option<MpvStream>>,
     // Held alive for as long as the player lives.
     _stream: Option<cpal::Stream>,
     _worker: Option<std::thread::JoinHandle<()>>,
@@ -152,6 +164,7 @@ impl Player {
                                     current: Mutex::new(None),
                                     has_output: true,
                                     out_label: label,
+                                    mpv: Mutex::new(None),
                                     _stream: Some(stream),
                                     _worker: Some(handle),
                                 }
@@ -191,13 +204,65 @@ impl Player {
             current: Mutex::new(None),
             has_output: false,
             out_label: "no audio device".to_string(),
+            mpv: Mutex::new(None),
             _stream: None,
             _worker: None,
         }
     }
 
+    /// Stop any mpv stream without touching the local pipeline.
+    fn kill_mpv(&self) {
+        // Dropping the handle kills the process (see MpvHandle::drop).
+        drop(self.mpv.lock().unwrap().take());
+    }
+
+    /// Send a command to the active mpv stream, if any.
+    fn mpv_send(&self, cmd: MpvCmd) -> bool {
+        if let Some(stream) = self.mpv.lock().unwrap().as_ref() {
+            stream.handle.send(cmd);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Stream `url` through mpv, replacing anything currently playing.
+    /// Returns false when mpv could not be started (caller falls back to
+    /// download-then-play). The local decoder is parked either way.
+    pub fn play_stream(&self, track: &Track, url: &str) -> bool {
+        self.kill_mpv();
+        // Park the local pipeline so the two backends never overlap.
+        if let Some(tx) = &self.cmd_tx {
+            let _ = tx.send(Command::Stop);
+        }
+        self.shared.frames_played.store(0, Ordering::Relaxed);
+        self.shared.buf.lock().unwrap().clear();
+        // A session gets the whole track; anonymous stream URLs are capped
+        // at roughly a minute of media on throttled networks.
+        let signed_in = crate::ytmusic::cookie_file().is_some();
+        match MpvHandle::spawn_with_auth(url, crate::mpv::default_sock_path(), signed_in) {
+            Ok((handle, events)) => {
+                *self.current.lock().unwrap() = Some(track.clone());
+                self.shared.paused.store(false, Ordering::Relaxed);
+                handle.send(MpvCmd::SetVolume(self.volume()));
+                *self.mpv.lock().unwrap() = Some(MpvStream {
+                    handle,
+                    events,
+                    url: url.to_string(),
+                    retry_anonymous: signed_in,
+                });
+                true
+            }
+            Err(e) => {
+                eprintln!("bitchord: {e:#}");
+                false
+            }
+        }
+    }
+
     /// Start playing `track`, replacing anything currently playing.
     pub fn play(&self, track: &Track) {
+        self.kill_mpv();
         *self.current.lock().unwrap() = Some(track.clone());
         self.shared.frames_played.store(0, Ordering::Relaxed);
         self.shared.paused.store(false, Ordering::Relaxed);
@@ -220,6 +285,13 @@ impl Player {
         if self.current.lock().unwrap().is_none() {
             return;
         }
+        if let Some(stream) = self.mpv.lock().unwrap().as_ref() {
+            // The worker owns the flag: it computes the target from the
+            // last mirrored state, sends it to mpv, and stores the result.
+            // Flipping it here too would make the worker invert back.
+            stream.handle.send(MpvCmd::TogglePause);
+            return;
+        }
         if self.has_output {
             let paused = self.shared.paused.load(Ordering::Relaxed);
             self.shared.paused.store(!paused, Ordering::Relaxed);
@@ -238,6 +310,9 @@ impl Player {
         if self.current.lock().unwrap().is_none() {
             return false;
         }
+        if let Some(stream) = self.mpv.lock().unwrap().as_ref() {
+            return stream.handle.shared.paused();
+        }
         if self.has_output {
             self.shared.paused.load(Ordering::Relaxed)
         } else {
@@ -247,6 +322,7 @@ impl Player {
 
     /// Stop playback and forget the current track.
     pub fn stop(&self) {
+        self.kill_mpv();
         if let Some(tx) = &self.cmd_tx {
             let _ = tx.send(Command::Stop);
         } else {
@@ -263,6 +339,9 @@ impl Player {
     /// Seek to an absolute position (seconds, clamped at zero).
     pub fn seek_to(&self, secs: f64) {
         let target = secs.max(0.0);
+        if self.mpv_send(MpvCmd::SeekTo(target)) {
+            return;
+        }
         if let Some(tx) = &self.cmd_tx {
             let _ = tx.send(Command::SeekTo(target));
         } else {
@@ -277,6 +356,9 @@ impl Player {
 
     /// Seek relative to the current position.
     pub fn seek_by(&self, delta: f64) {
+        if self.mpv_send(MpvCmd::SeekBy(delta)) {
+            return;
+        }
         if self.cmd_tx.is_some() {
             if let Some(tx) = &self.cmd_tx {
                 let _ = tx.send(Command::SeekBy(delta));
@@ -290,7 +372,10 @@ impl Player {
     /// Set volume on a 0.0–1.5 scale (values above 1.0 amplify).
     pub fn set_volume(&self, v: f32) {
         let v = v.clamp(0.0, 1.5);
-        self.shared.volume_bits.store(v.to_bits(), Ordering::Relaxed);
+        self.shared
+            .volume_bits
+            .store(v.to_bits(), Ordering::Relaxed);
+        self.mpv_send(MpvCmd::SetVolume(v));
     }
 
     /// Current volume.
@@ -300,6 +385,9 @@ impl Player {
 
     /// Playback position in seconds.
     pub fn position_secs(&self) -> f64 {
+        if let Some(stream) = self.mpv.lock().unwrap().as_ref() {
+            return stream.handle.shared.position_secs();
+        }
         if self.has_output {
             self.shared.position_secs()
         } else {
@@ -319,6 +407,48 @@ impl Player {
     /// Drain pending backend events (call once per UI tick).
     pub fn poll_events(&self) -> Vec<PlayerEvent> {
         let mut out: Vec<PlayerEvent> = self.events.try_iter().collect();
+        let mut retry_msg: Option<String> = None;
+        {
+            let mut guard = self.mpv.lock().unwrap();
+            if let Some(stream) = guard.as_mut() {
+                for e in stream.events.try_iter() {
+                    match e {
+                        MpvEvent::Ended => out.push(PlayerEvent::Ended),
+                        MpvEvent::Error(msg) => {
+                            // A stale session should not strand a public
+                            // video: one anonymous retry. Genuine network
+                            // and solver failures fail either way.
+                            if stream.retry_anonymous && crate::ytmusic::session_refused(&msg) {
+                                retry_msg = Some(msg);
+                            } else {
+                                out.push(PlayerEvent::Error(msg));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(msg) = retry_msg {
+            let old = self.mpv.lock().unwrap().take();
+            if let Some(stream) = old {
+                let url = stream.url;
+                drop(stream.handle);
+                match MpvHandle::spawn(&url, crate::mpv::default_sock_path()) {
+                    Ok((handle, events)) => {
+                        handle.send(MpvCmd::SetVolume(self.volume()));
+                        *self.mpv.lock().unwrap() = Some(MpvStream {
+                            handle,
+                            events,
+                            url,
+                            retry_anonymous: false,
+                        });
+                    }
+                    Err(e) => out.push(PlayerEvent::Error(format!(
+                        "{msg}; anonymous retry failed: {e}"
+                    ))),
+                }
+            }
+        }
         if !self.has_output {
             let mut d = self.dummy.lock().unwrap();
             if !d.ended_sent {
@@ -345,14 +475,18 @@ impl Player {
         self.has_output
     }
 
-    /// Short label for the output device, shown in the TUI footer.
-    pub fn out_label(&self) -> &str {
-        &self.out_label
+    /// Short label for the output, shown in the TUI footer.
+    pub fn out_label(&self) -> String {
+        if self.mpv.lock().unwrap().is_some() {
+            return "mpv stream".to_string();
+        }
+        self.out_label.clone()
     }
 }
 
 impl Drop for Player {
     fn drop(&mut self) {
+        drop(self.mpv.lock().unwrap().take());
         if let Some(tx) = self.cmd_tx.take() {
             let _ = tx.send(Command::Quit);
         }
@@ -494,7 +628,14 @@ impl Resampler {
 ///
 /// Mapping: mono duplicates to every channel; stereo-to-mono takes the mean;
 /// otherwise channel `c` comes from source channel `c` (zero-padded).
-fn lerp_channel(a: &[f32], b: &[f32], src_ch: usize, dst_ch: usize, out_c: usize, alpha: f32) -> f32 {
+fn lerp_channel(
+    a: &[f32],
+    b: &[f32],
+    src_ch: usize,
+    dst_ch: usize,
+    out_c: usize,
+    alpha: f32,
+) -> f32 {
     if src_ch == 1 {
         return a[0] * (1.0 - alpha) + b[0] * alpha;
     }
@@ -568,7 +709,8 @@ fn decoder_loop(
         }
 
         // Backpressure: don't run too far ahead of the output.
-        let cap = shared.out_rate as usize * shared.out_channels.max(1) as usize * BUFFER_AHEAD_SECS;
+        let cap =
+            shared.out_rate as usize * shared.out_channels.max(1) as usize * BUFFER_AHEAD_SECS;
         if shared.buf.lock().unwrap().len() >= cap {
             std::thread::sleep(Duration::from_millis(20));
             continue;
@@ -756,9 +898,7 @@ fn apply_seek(active: &mut Active, shared: &SharedQueue, target: f64) {
                 .find(|t| t.id == active.track_id)
                 .and_then(|t| t.codec_params.time_base);
             match tb {
-                Some(tb) if tb.denom > 0 => {
-                    s.actual_ts as f64 * tb.numer as f64 / tb.denom as f64
-                }
+                Some(tb) if tb.denom > 0 => s.actual_ts as f64 * tb.numer as f64 / tb.denom as f64,
                 _ => target,
             }
         })
@@ -842,6 +982,7 @@ mod tests {
             duration_secs: Some(1.0),
             source: crate::library::TrackSource::Local,
             detail: String::new(),
+            art_url: String::new(),
         };
         let player = Player::new();
         player.play(&track);
@@ -860,7 +1001,212 @@ mod tests {
                 break;
             }
         }
-        assert!(ended, "expected Ended for 1s clip (has_output={})", player.has_output());
+        assert!(
+            ended,
+            "expected Ended for 1s clip (has_output={})",
+            player.has_output()
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Fake mpv for the retry test: records whether each spawn carries
+    /// cookies. Signed-in spawns are refused (stale export), anonymous
+    /// ones play.
+    const RETRY_AWARE_MPV: &str = r#"#!/usr/bin/env python3
+import json, os, socket, sys, time
+arglog = os.environ["MPV_ARGLOG"]
+auth = any(a.startswith("--ytdl-raw-options-append=cookies=") for a in sys.argv[1:])
+with open(arglog, "a") as f:
+    f.write(("auth" if auth else "anon") + "\n")
+sock_path = None
+log_path = None
+for a in sys.argv[1:]:
+    if a.startswith("--input-ipc-server="):
+        sock_path = a.split("=", 1)[1]
+    elif a.startswith("--log-file="):
+        log_path = a.split("=", 1)[1]
+if auth and log_path:
+    with open(log_path, "w") as f:
+        f.write("[   1.000][e][ytdl_hook] ERROR: [youtube] testvid: The page needs to be reloaded.\n")
+if os.path.exists(sock_path):
+    os.unlink(sock_path)
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(sock_path)
+srv.listen(1)
+srv.settimeout(10)
+conn, _ = srv.accept()
+conn.settimeout(5)
+f = conn.makefile("r")
+t0 = time.time()
+paused = False
+for raw in f:
+    try:
+        msg = json.loads(raw)
+    except Exception:
+        continue
+    rid = msg.get("request_id", 0)
+    cmd = msg.get("command", [])
+    if not isinstance(cmd, list) or not cmd:
+        continue
+    if cmd[0] == "get_property":
+        prop = cmd[1] if len(cmd) > 1 else ""
+        el = 0.0 if paused else time.time() - t0
+        # Signed-in: never loads (session refused). Anonymous: short stream.
+        finished = False if auth else el > 0.4
+        if prop == "time-pos":
+            data = None if (auth or finished) else min(el, 1.0)
+        elif prop == "duration":
+            data = None if (auth or finished) else 1.0
+        elif prop == "eof-reached":
+            data = False
+        elif prop == "idle-active":
+            data = True if auth else finished
+        elif prop == "pause":
+            data = paused
+        else:
+            data = None
+        conn.sendall((json.dumps({"request_id": rid, "error": "success", "data": data}) + "\n").encode())
+    elif cmd[0] == "set_property" and len(cmd) > 2:
+        if cmd[1] == "pause":
+            paused = cmd[2] in ("yes", True)
+        conn.sendall((json.dumps({"request_id": rid, "error": "success"}) + "\n").encode())
+    elif cmd[0] == "seek":
+        conn.sendall((json.dumps({"request_id": rid, "error": "success"}) + "\n").encode())
+"#;
+
+    #[test]
+    fn refused_session_stream_retries_anonymously() {
+        use std::os::unix::fs::PermissionsExt;
+        let _mpv = crate::test_support::MPV_BIN_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _env = crate::test_support::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join("bitchord-test-player-retry");
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("fake-retry-mpv");
+        std::fs::write(&fake, RETRY_AWARE_MPV).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let arglog = dir.join("spawns.txt");
+        std::env::set_var("MPV_BIN", &fake);
+        std::env::set_var("MPV_ARGLOG", &arglog);
+        std::env::set_var("BITCHORD_COOKIES", "/tmp/player-retry-cookies.txt");
+
+        let player = Player::new();
+        let track = crate::library::Track {
+            path: dir.join("stream.m4a"),
+            title: "stream".to_string(),
+            artist: String::new(),
+            album: String::new(),
+            duration_secs: None,
+            source: crate::library::TrackSource::YouTube {
+                video_id: "testvid".to_string(),
+            },
+            detail: String::new(),
+            art_url: String::new(),
+        };
+        assert!(
+            player.play_stream(&track, "https://example.invalid/watch?v=testvid"),
+            "fake mpv should start"
+        );
+
+        let mut errors = Vec::new();
+        let mut ended = false;
+        for _ in 0..100 {
+            for e in player.poll_events() {
+                match e {
+                    PlayerEvent::Error(m) => errors.push(m),
+                    PlayerEvent::Ended => ended = true,
+                }
+            }
+            if ended {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        drop(player);
+        std::env::remove_var("MPV_BIN");
+        std::env::remove_var("MPV_ARGLOG");
+        std::env::remove_var("BITCHORD_COOKIES");
+        let spawns = std::fs::read_to_string(&arglog).unwrap_or_default();
+        assert!(
+            spawns.lines().any(|l| l == "auth"),
+            "signed-in spawn missing:\n{spawns}"
+        );
+        assert!(
+            spawns.lines().any(|l| l == "anon"),
+            "anonymous retry missing:\n{spawns}"
+        );
+        assert!(errors.is_empty(), "retry surfaced an error: {errors:?}");
+        assert!(ended, "anonymous stream should play to the end");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Regression: pause on an mpv stream flipped the shared flag in the
+    /// player *and* again in the worker, so mpv got the opposite command
+    /// and Space appeared to do nothing on YouTube streams.
+    #[test]
+    fn stream_pause_toggles_twice() {
+        use std::os::unix::fs::PermissionsExt;
+        let _mpv = crate::test_support::MPV_BIN_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _env = crate::test_support::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::env::remove_var("BITCHORD_COOKIES");
+        let dir = std::env::temp_dir().join("bitchord-test-player-pause");
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("fake-pause-mpv");
+        std::fs::write(&fake, RETRY_AWARE_MPV).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let arglog = dir.join("spawns.txt");
+        std::env::set_var("MPV_BIN", &fake);
+        std::env::set_var("MPV_ARGLOG", &arglog);
+
+        let player = Player::new();
+        let track = crate::library::Track {
+            path: dir.join("stream.m4a"),
+            title: "stream".to_string(),
+            artist: String::new(),
+            album: String::new(),
+            duration_secs: None,
+            source: crate::library::TrackSource::YouTube {
+                video_id: "testvid".to_string(),
+            },
+            detail: String::new(),
+            art_url: String::new(),
+        };
+        assert!(
+            player.play_stream(&track, "https://example.invalid/watch?v=testvid"),
+            "fake mpv should start"
+        );
+        assert!(!player.paused(), "stream starts unpaused");
+
+        let wait_paused = |player: &Player, want: bool| {
+            for _ in 0..60 {
+                if player.paused() == want {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            player.paused() == want
+        };
+
+        player.toggle_pause();
+        assert!(wait_paused(&player, true), "first Space should pause");
+        player.toggle_pause();
+        assert!(wait_paused(&player, false), "second Space should resume");
+
+        drop(player);
+        std::env::remove_var("MPV_BIN");
+        std::env::remove_var("MPV_ARGLOG");
+        let spawns = std::fs::read_to_string(&arglog).unwrap_or_default();
+        assert!(
+            spawns.lines().all(|l| l == "anon"),
+            "no session configured, spawns should stay anonymous:\n{spawns}"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
