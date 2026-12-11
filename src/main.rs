@@ -145,6 +145,14 @@ fn run_loop(
             .draw(|frame| ui::draw(frame, app))
             .context("cannot draw UI")?;
 
+        if app.kitty_clear_pending {
+            app.kitty_clear_pending = false;
+            use std::io::Write as _;
+            let _ = terminal
+                .backend_mut()
+                .write_all(b"\x1b_Ga=d,d=A,q=2\x1b\\");
+        }
+
         if event::poll(Duration::from_millis(100)).context("cannot poll input")? {
             match event::read().context("cannot read input")? {
                 Event::Key(key) if key.kind != event::KeyEventKind::Release => {

@@ -273,9 +273,10 @@ impl App {
             Source::YouTube if self.yt_tracks.is_empty() => {
                 Some("YouTube Music — press / and Enter to search".to_string())
             }
-            Source::Addon(_) if self.addon_tracks.is_empty() => {
-                Some(format!("{} — press / and Enter to search", self.source_label()))
-            }
+            Source::Addon(_) if self.addon_tracks.is_empty() => Some(format!(
+                "{} — press / and Enter to search",
+                self.source_label()
+            )),
             _ => None,
         };
         self.message = empty_hint;
@@ -308,7 +309,10 @@ impl App {
         // Only one search at a time; the newest query wins.
         self.yt_search = Some((
             query.clone(),
-            self.yt_client.as_ref().expect("client").search(query.clone()),
+            self.yt_client
+                .as_ref()
+                .expect("client")
+                .search(query.clone()),
         ));
         self.yt_searching = true;
         self.message = Some(format!("searching YouTube Music for “{query}”…"));
@@ -378,10 +382,7 @@ impl App {
     /// Rows currently shown (after search filtering).
     pub fn visible_tracks(&self) -> Vec<&Track> {
         let list = self.active_list();
-        self.visible
-            .iter()
-            .filter_map(|&i| list.get(i))
-            .collect()
+        self.visible.iter().filter_map(|&i| list.get(i)).collect()
     }
 
     pub fn visible_len(&self) -> usize {
@@ -547,12 +548,7 @@ impl App {
         }
     }
 
-    fn begin_fetch(
-        &mut self,
-        source: Source,
-        track: Track,
-        rx: mpsc::Receiver<DownloadProgress>,
-    ) {
+    fn begin_fetch(&mut self, source: Source, track: Track, rx: mpsc::Receiver<DownloadProgress>) {
         self.download = Some(rx);
         self.download_since = Some(Instant::now());
         self.pending = Some((source, track));
@@ -574,7 +570,10 @@ impl App {
         if len == 0 {
             return;
         }
-        let cur_in_source = self.current.filter(|(s, _)| *s == self.source).map(|(_, i)| i);
+        let cur_in_source = self
+            .current
+            .filter(|(s, _)| *s == self.source)
+            .map(|(_, i)| i);
         if self.shuffle && len > 1 {
             let mut rng = thread_rng();
             let mut idx = cur_in_source.unwrap_or(0);
@@ -609,7 +608,10 @@ impl App {
             self.player.seek_to(0.0);
             return;
         }
-        let cur_in_source = self.current.filter(|(s, _)| *s == self.source).map(|(_, i)| i);
+        let cur_in_source = self
+            .current
+            .filter(|(s, _)| *s == self.source)
+            .map(|(_, i)| i);
         match cur_in_source {
             Some(i) if i > 0 => self.play_at(self.source, i - 1),
             Some(_) => self.player.seek_to(0.0),
@@ -629,6 +631,9 @@ impl App {
                 _ => self.next(),
             },
             PlayerEvent::Error(msg) => {
+                // The footer truncates; keep the full text on disk so a
+                // pasted error can actually be diagnosed.
+                log_error(&msg);
                 self.message = Some(msg);
             }
         }
@@ -721,8 +726,7 @@ impl App {
                     .map(|a| a.name.clone())
                     .unwrap_or_default();
                 let n = songs.len();
-                self.addon_tracks =
-                    songs.iter().map(|s| s.to_track(&addon)).collect();
+                self.addon_tracks = songs.iter().map(|s| s.to_track(&addon)).collect();
                 if matches!(self.source, Source::Addon(i) if i == index) {
                     self.selected = 0;
                     self.apply_filter();
@@ -801,13 +805,20 @@ impl App {
                     downloaded_bytes,
                     total_bytes,
                 }) => {
+                    // Buffering a pending track vs filling the cache behind
+                    // an mpv stream: say which.
+                    let verb = if self.pending.is_some() {
+                        "buffering"
+                    } else {
+                        "caching"
+                    };
                     self.dl_status = Some(match total_bytes {
                         Some(total) if total > 0 => {
                             let pct =
                                 (ytmusic::progress_ratio(downloaded_bytes, total) * 100.0) as u64;
-                            format!("buffering… {pct}%")
+                            format!("{verb}… {pct}%")
                         }
-                        _ => format!("buffering… {:.1} MB", downloaded_bytes as f64 / 1e6),
+                        _ => format!("{verb}… {:.1} MB", downloaded_bytes as f64 / 1e6),
                     });
                 }
                 Ok(DownloadProgress::Done { path }) => {
@@ -890,11 +901,6 @@ impl App {
         }
     }
 
-    /// Track currently waiting for its download, if any.
-    pub fn pending_track(&self) -> Option<&Track> {
-        self.pending.as_ref().map(|(_, t)| t)
-    }
-
     pub fn position_secs(&self) -> f64 {
         self.player.position_secs()
     }
@@ -938,6 +944,46 @@ impl App {
         }
         let n = self.tracks.len();
         self.message = Some(format!("library rescanned: {n} tracks"));
+    }
+}
+
+/// Append a backend error to the persistent log
+/// (`~/.cache/bitchord/errors.log`, or `$BITCHORD_CACHE/bitchord/errors.log`
+/// when that override is set). Rotates past 200 KB so it cannot grow
+/// without bound.
+pub fn log_error(message: &str) {
+    let base = std::env::var_os("BITCHORD_CACHE")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::var_os("HOME")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| std::path::PathBuf::from("."))
+                .join(".cache")
+        });
+    log_error_to(&base, message);
+}
+
+fn log_error_to(base: &std::path::Path, message: &str) {
+    let dir = base.join("bitchord");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let path = dir.join("errors.log");
+    if path.metadata().map(|m| m.len()).unwrap_or(0) > 200_000 {
+        let _ = std::fs::remove_file(&path);
+    }
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let line = format!("{ts} {message}\n");
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let _ = f.write_all(line.as_bytes());
     }
 }
 
@@ -1119,6 +1165,57 @@ mod tests {
         assert!(app.is_playing() || app.current_track().is_some());
         std::env::remove_var("BITCHORD_CACHE");
         std::fs::remove_dir_all(&sandbox).ok();
+    }
+
+    #[test]
+    fn failed_foreground_fetch_reports_loud() {
+        let mut app = test_app();
+        let (tx, rx) = mpsc::channel();
+        app.download = Some(rx);
+        app.download_since = Some(Instant::now());
+        app.pending = Some((Source::YouTube, test_track("x", None)));
+        tx.send(DownloadProgress::Failed {
+            message: "boom".to_string(),
+        })
+        .unwrap();
+        app.pump_download();
+        let msg = app.message.clone().unwrap();
+        assert!(msg.contains("boom"));
+        assert!(!msg.contains("streaming continues"));
+    }
+
+    #[test]
+    fn error_events_land_in_footer_and_log() {
+        // Footer path (no env involved).
+        let mut app = test_app();
+        app.on_player_event(PlayerEvent::Error("boom-log-me".to_string()));
+        assert!(app.message.as_deref() == Some("boom-log-me"));
+
+        // Log path, hermetic via explicit base dir (no env races).
+        let sandbox = std::env::temp_dir().join("bitchord-test-errlog");
+        log_error_to(&sandbox, "boom-log-disk");
+        log_error_to(&sandbox, "boom-log-disk-2");
+        let log = std::fs::read_to_string(sandbox.join("bitchord").join("errors.log")).unwrap();
+        assert!(log.contains("boom-log-disk"), "{log}");
+        assert!(log.contains("boom-log-disk-2"), "{log}");
+        std::fs::remove_dir_all(&sandbox).ok();
+    }
+
+    #[test]
+    fn failed_background_fill_reports_soft() {
+        let mut app = test_app();
+        let (tx, rx) = mpsc::channel();
+        app.download = Some(rx);
+        app.download_since = Some(Instant::now());
+        app.pending = None; // background cache fill, mpv streaming
+        tx.send(DownloadProgress::Failed {
+            message: "boom".to_string(),
+        })
+        .unwrap();
+        app.pump_download();
+        let msg = app.message.clone().unwrap();
+        assert!(msg.contains("streaming continues"));
+        assert!(msg.contains("boom"));
     }
 
     #[test]
