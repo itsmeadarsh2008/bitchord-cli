@@ -9,8 +9,11 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use symphonia::core::formats::FormatOptions;
+use symphonia::core::io::BufReader;
 use symphonia::core::io::MediaSourceStream;
-use symphonia::core::meta::{StandardTagKey, Tag};
+use symphonia::core::meta::{
+    MetadataBuilder, MetadataOptions, MetadataRevision, StandardTagKey, StandardVisualKey, Tag,
+};
 use symphonia::core::probe::Hint;
 
 /// File extensions BitChord CLI will pick up (lowercase, no dot).
@@ -46,6 +49,9 @@ pub struct Track {
     pub source: TrackSource,
     /// Extra display info, e.g. YouTube play counts. Empty for local files.
     pub detail: String,
+    /// Artwork URL (largest advertised thumbnail), empty when unknown.
+    /// Local files leave this empty — their art is embedded in the file.
+    pub art_url: String,
 }
 
 impl Track {
@@ -144,6 +150,7 @@ fn probe_track(path: &Path) -> Track {
         duration_secs,
         source: TrackSource::Local,
         detail: String::new(),
+        art_url: String::new(),
     }
 }
 
@@ -189,18 +196,108 @@ fn probe_metadata(
         tags.extend(rev.tags().iter().cloned());
     }
 
-    let pick = |key: StandardTagKey| {
+    let pick = |key: StandardTagKey, tags: &[Tag]| {
         tags.iter()
             .find(|t| t.std_key == Some(key))
             .map(|t| t.value.to_string())
     };
 
-    Some((
-        pick(StandardTagKey::TrackTitle),
-        pick(StandardTagKey::Artist),
-        pick(StandardTagKey::Album),
-        duration_secs,
-    ))
+    let mut title = pick(StandardTagKey::TrackTitle, &tags);
+    let mut artist = pick(StandardTagKey::Artist, &tags);
+    let mut album = pick(StandardTagKey::Album, &tags);
+    // The MP3 demuxer leaves its metadata log empty, so fill any gaps
+    // from a directly-read ID3v2 tag.
+    if title.is_none() || artist.is_none() || album.is_none() {
+        if let Some(rev) = id3v2_revision(path) {
+            let id3 = rev.tags();
+            if title.is_none() {
+                title = pick(StandardTagKey::TrackTitle, id3);
+            }
+            if artist.is_none() {
+                artist = pick(StandardTagKey::Artist, id3);
+            }
+            if album.is_none() {
+                album = pick(StandardTagKey::Album, id3);
+            }
+        }
+    }
+
+    Some((title, artist, album, duration_secs))
+}
+
+/// Embedded cover art (front cover preferred), as encoded image bytes.
+///
+/// Header-only probe, like [`probe_metadata`]; returns the raw JPEG/PNG
+/// bytes from the file's metadata, or `None` when the track carries no
+/// picture. Callers decode and downscale (see `crate::art`).
+pub fn embedded_art(path: &Path) -> Option<Vec<u8>> {
+    let file = std::fs::File::open(path).ok()?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        hint.with_extension(ext);
+    }
+
+    let probed = symphonia::default::get_probe()
+        .format(
+            &hint,
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .ok()?;
+    let mut format = probed.format;
+    let metadata = format.metadata();
+    if let Some(rev) = metadata.current() {
+        if let Some(art) = pick_visual(rev) {
+            return Some(art);
+        }
+    }
+    // The MP3 demuxer never fills its metadata log, so ID3v2 covers (and
+    // tags, in `probe_metadata`) are read directly instead.
+    id3v2_revision(path).and_then(|rev| pick_visual(&rev))
+}
+
+/// Highest-value picture in a metadata revision: front cover, else the
+/// first image present.
+fn pick_visual(rev: &MetadataRevision) -> Option<Vec<u8>> {
+    let visuals = rev.visuals();
+    let pick = visuals
+        .iter()
+        .find(|v| v.usage == Some(StandardVisualKey::FrontCover) && !v.data.is_empty())
+        .or_else(|| visuals.iter().find(|v| !v.data.is_empty()))?;
+    Some(pick.data.to_vec())
+}
+
+/// Parse a leading ID3v2 tag (the MP3 case) with `symphonia-metadata`.
+/// Only the tag bytes are read, never the whole file.
+fn id3v2_revision(path: &Path) -> Option<MetadataRevision> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut header = [0u8; 10];
+    file.read_exact(&mut header).ok()?;
+    if &header[..3] != b"ID3" {
+        return None;
+    }
+    let synchsafe = |b: &[u8]| -> usize {
+        b.iter()
+            .fold(0usize, |acc, &x| (acc << 7) | (x & 0x7f) as usize)
+    };
+    let tag_size = synchsafe(&header[6..10]);
+    if tag_size == 0 || tag_size > 32 * 1024 * 1024 {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(10 + tag_size);
+    bytes.extend_from_slice(&header);
+    let mut rest = Vec::new();
+    file.take(tag_size as u64).read_to_end(&mut rest).ok()?;
+    bytes.extend_from_slice(&rest);
+
+    let mut reader = BufReader::new(&bytes);
+    let mut builder = MetadataBuilder::new();
+    symphonia_metadata::id3v2::read_id3v2(&mut reader, &mut builder).ok()?;
+    Some(builder.metadata())
 }
 
 /// Guess duration cheaply for tests: decode-free, header only.
@@ -243,6 +340,118 @@ mod tests {
         assert_eq!(format_duration(Some(3723.0)), "1:02:03");
         assert_eq!(format_duration(None), "--:--");
         assert_eq!(format_duration(Some(f64::NAN)), "--:--");
+    }
+
+    #[test]
+    fn reads_mp3_id3_tags() {
+        let dir = std::env::temp_dir().join("bitchord-test-id3");
+        std::fs::create_dir_all(&dir).unwrap();
+        let song = dir.join("tagged.mp3");
+        let made = std::process::Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=1",
+                "-c:a",
+                "libmp3lame",
+                "-metadata",
+                "title=Blue in Green",
+                "-metadata",
+                "artist=Miles Davis",
+                "-metadata",
+                "album=Kind of Blue",
+            ])
+            .arg(&song)
+            .output()
+            .expect("ffmpeg");
+        assert!(
+            made.status.success(),
+            "ffmpeg tag synthesis: {}",
+            String::from_utf8_lossy(&made.stderr)
+        );
+        let track = probe_track(&song);
+        assert_eq!(track.title, "Blue in Green");
+        assert_eq!(track.artist, "Miles Davis");
+        assert_eq!(track.album, "Kind of Blue");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn extracts_embedded_cover_art() {
+        let dir = std::env::temp_dir().join("bitchord-test-art");
+        std::fs::create_dir_all(&dir).unwrap();
+        let cover = dir.join("cover.png");
+        let song = dir.join("with-cover.mp3");
+        let made = std::process::Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=1",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red:s=64x64:d=1",
+                "-map",
+                "0:a",
+                "-map",
+                "1:v",
+                "-c:a",
+                "libmp3lame",
+                "-c:v",
+                "png",
+                "-id3v2_version",
+                "3",
+                "-metadata:s:v",
+                "title=Cover",
+                "-metadata:s:v",
+                "comment=Cover (front)",
+            ])
+            .arg(&song)
+            .output()
+            .expect("ffmpeg");
+        assert!(
+            made.status.success(),
+            "ffmpeg cover synthesis: {}",
+            String::from_utf8_lossy(&made.stderr)
+        );
+        let wav_no_art = dir.join("no-cover.mp3");
+        let plain = std::process::Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=220:duration=1",
+                "-c:a",
+                "libmp3lame",
+            ])
+            .arg(&wav_no_art)
+            .output()
+            .expect("ffmpeg");
+        assert!(plain.status.success());
+
+        let art = embedded_art(&song).expect("embedded cover");
+        // PNG signature.
+        assert_eq!(&art[..8], b"\x89PNG\r\n\x1a\n", "expected PNG cover bytes");
+        assert!(
+            embedded_art(&wav_no_art).is_none(),
+            "plain mp3 has no cover"
+        );
+        let _ = cover;
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

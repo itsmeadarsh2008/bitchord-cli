@@ -33,6 +33,8 @@ pub struct YtSong {
     /// Duration label from the API, e.g. "3:45".
     pub duration: String,
     pub plays: String,
+    /// Largest advertised thumbnail URL, empty when none.
+    pub art_url: String,
 }
 
 impl YtSong {
@@ -203,6 +205,12 @@ impl YtSong {
             album: s.album.as_ref().map(|a| a.name.clone()).unwrap_or_default(),
             duration: s.duration.clone(),
             plays: s.plays.clone(),
+            art_url: s
+                .thumbnails
+                .iter()
+                .max_by_key(|t| t.width)
+                .map(|t| t.url.clone())
+                .unwrap_or_default(),
         }
     }
 

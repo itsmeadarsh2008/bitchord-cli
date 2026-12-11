@@ -43,6 +43,8 @@ pub struct AddonSong {
     pub duration: String,
     /// Extra display info (plays, bitrate, …).
     pub detail: String,
+    /// Optional artwork URL from the addon.
+    pub art_url: String,
 }
 
 impl AddonSong {
@@ -52,10 +54,31 @@ impl AddonSong {
         Some(Self {
             id: obj.get("id")?.as_str()?.to_string(),
             title: obj.get("title")?.as_str()?.to_string(),
-            artist: obj.get("artist").and_then(|s| s.as_str()).unwrap_or_default().to_string(),
-            album: obj.get("album").and_then(|s| s.as_str()).unwrap_or_default().to_string(),
-            duration: obj.get("duration").and_then(|s| s.as_str()).unwrap_or_default().to_string(),
-            detail: obj.get("detail").and_then(|s| s.as_str()).unwrap_or_default().to_string(),
+            artist: obj
+                .get("artist")
+                .and_then(|s| s.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            album: obj
+                .get("album")
+                .and_then(|s| s.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            duration: obj
+                .get("duration")
+                .and_then(|s| s.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            detail: obj
+                .get("detail")
+                .and_then(|s| s.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            art_url: obj
+                .get("art_url")
+                .and_then(|s| s.as_str())
+                .unwrap_or_default()
+                .to_string(),
         })
     }
 
@@ -73,6 +96,7 @@ impl AddonSong {
                 id: self.id.clone(),
             },
             detail: self.detail.clone(),
+            art_url: self.art_url.clone(),
         }
     }
 }
@@ -290,14 +314,23 @@ fn run_fetch(addon: &Addon, id: &str, dest: &Path) -> Result<()> {
 
 /// Best-effort `info` for health checks; `None` when the addon is broken.
 pub fn info(addon: &Addon) -> Option<(String, String)> {
-    let out = std::process::Command::new(&addon.cmd).arg("info").output().ok()?;
+    let out = std::process::Command::new(&addon.cmd)
+        .arg("info")
+        .output()
+        .ok()?;
     if !out.status.success() {
         return None;
     }
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
     Some((
-        v.get("name").and_then(|s| s.as_str()).unwrap_or(&addon.name).to_string(),
-        v.get("version").and_then(|s| s.as_str()).unwrap_or("?").to_string(),
+        v.get("name")
+            .and_then(|s| s.as_str())
+            .unwrap_or(&addon.name)
+            .to_string(),
+        v.get("version")
+            .and_then(|s| s.as_str())
+            .unwrap_or("?")
+            .to_string(),
     ))
 }
 
@@ -311,7 +344,12 @@ fn probe_cached_file(path: &Path) -> Result<()> {
     let file = std::fs::File::open(path).context("cannot reopen cache file")?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
     symphonia::default::get_probe()
-        .format(&Hint::new(), mss, &FormatOptions::default(), &MetadataOptions::default())
+        .format(
+            &Hint::new(),
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
         .context("downloaded audio uses an unsupported container")?;
     Ok(())
 }
@@ -390,10 +428,7 @@ fi
                 assert_eq!(songs[0].duration, "2:30");
                 let track = songs[0].to_track("good");
                 assert_eq!(track.duration_secs, Some(150.0));
-                assert!(matches!(
-                    track.source,
-                    TrackSource::Addon { .. }
-                ));
+                assert!(matches!(track.source, TrackSource::Addon { .. }));
             }
             AddonSearchOutcome::Err { message } => panic!("unexpected: {message}"),
         }
