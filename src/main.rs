@@ -5,10 +5,22 @@
 
 mod addons;
 mod app;
+mod art;
+mod mpv;
 mod library;
 mod player;
 mod ui;
 mod ytmusic;
+
+/// Serializes tests that mutate process-wide environment variables.
+#[cfg(test)]
+pub(crate) mod test_support {
+    /// Auth vars (`BITCHORD_COOKIES`, `BITCHORD_PO_TOKEN`) shared by the
+    /// ytmusic, mpv and player tests.
+    pub static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// `MPV_BIN` is process-wide and used by mpv and player tests.
+    pub static MPV_BIN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+}
 
 use std::io::{self, IsTerminal};
 use std::path::PathBuf;

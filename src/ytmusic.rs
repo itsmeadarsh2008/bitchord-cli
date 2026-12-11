@@ -68,10 +68,19 @@ pub fn parse_duration_label(label: &str) -> Option<f64> {
 /// Progress updates from a background download.
 #[derive(Debug, Clone)]
 pub enum DownloadProgress {
-    Started { total_bytes: Option<u64> },
-    Progress { downloaded_bytes: u64, total_bytes: Option<u64> },
-    Done { path: PathBuf },
-    Failed { message: String },
+    Started {
+        total_bytes: Option<u64>,
+    },
+    Progress {
+        downloaded_bytes: u64,
+        total_bytes: Option<u64>,
+    },
+    Done {
+        path: PathBuf,
+    },
+    Failed {
+        message: String,
+    },
 }
 
 /// 0.0–1.0 download progress ratio from byte counts.
@@ -88,6 +97,114 @@ pub fn progress_ratio(downloaded: u64, total: u64) -> f64 {
 pub enum SearchOutcome {
     Ok { songs: Vec<YtSong> },
     Err { message: String },
+}
+
+/// Logged-in session for YouTube, via `BITCHORD_COOKIES` pointing at a
+/// Netscape-format cookies file (exported from a browser). Authenticated
+/// requests dodge throttling, age gates and login walls that stop anonymous
+/// clients — the same reason the upstream app supports sign-in.
+pub fn cookie_file() -> Option<String> {
+    std::env::var("BITCHORD_COOKIES")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Proof-of-origin tokens for YouTube, via `BITCHORD_PO_TOKEN`.
+///
+/// One or comma-separated `client.context+token` values (e.g.
+/// `web.gvs+TOKEN,android.gvs+TOKEN`), the format yt-dlp documents for
+/// `--extractor-args youtube:po_token=…`. Passed straight through to yt-dlp
+/// on both the download and mpv paths.
+pub fn po_tokens() -> Vec<String> {
+    std::env::var("BITCHORD_PO_TOKEN")
+        .ok()
+        .map(|s| {
+            s.split(',')
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Hint appended to failures that are caused by auth/network refusals.
+pub fn auth_hint(text: &str) -> &'static str {
+    let lower = text.to_lowercase();
+    if lower.contains("signature solving failed")
+        || lower.contains("n challenge solving failed")
+        || lower.contains("javascript runtime")
+        || lower.contains("js runtime")
+        || lower.contains("only images are available")
+    {
+        return " — yt-dlp could not solve YouTube's player challenge; install Node.js and update yt-dlp (2026.11.23 or newer)";
+    }
+    if lower.contains("page needs to be reloaded") || lower.contains("cannot access local variable")
+    {
+        // The old tv_downgraded extraction path answers this way.
+        return " — yt-dlp is too old for YouTube's current TV client; update yt-dlp (2026.11.23 or newer)";
+    }
+    if lower.contains("requested format is not available") {
+        return " — no playable audio format was found; update yt-dlp and keep BITCHORD_COOKIES fresh";
+    }
+    if [
+        "sign in",
+        "log in",
+        "login",
+        "age",
+        "confirm your age",
+        "premium",
+    ]
+    .iter()
+    .any(|k| lower.contains(k))
+    {
+        return " — sign in via BITCHORD_COOKIES to unlock it";
+    }
+    if lower.contains("http error 403") || lower.contains("403: forbidden") {
+        return " — YouTube is throttling anonymous playback; set BITCHORD_COOKIES for full tracks";
+    }
+    ""
+}
+
+/// JavaScript runtime for yt-dlp's EJS challenge solver.
+///
+/// `BITCHORD_JS_RUNTIME` overrides the name or path; otherwise the first of
+/// `node`, `deno` or `bun` on `PATH` wins. Without a runtime yt-dlp can only
+/// use the clients that need no signature solving, which on current YouTube
+/// often means no audio formats at all.
+pub fn js_runtime() -> Option<String> {
+    if let Ok(value) = std::env::var("BITCHORD_JS_RUNTIME") {
+        let value = value.trim();
+        if !value.is_empty() {
+            return Some(value.to_string());
+        }
+    }
+    ["node", "deno", "bun"]
+        .iter()
+        .find(|name| command_on_path(name))
+        .map(|name| (*name).to_string())
+}
+
+fn command_on_path(name: &str) -> bool {
+    let Some(paths) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&paths).any(|dir| dir.join(name).is_file())
+}
+
+/// Build the `--extractor-args` value shared by the yt-dlp download and mpv
+/// paths, or `None` when there is nothing to pass.
+///
+/// PO tokens must travel in one value: repeated `--extractor-args youtube:…`
+/// flags override each other (same extractor), and mpv's
+/// `--ytdl-raw-options` list keeps only one value per key.
+fn build_extractor_args(tokens: &[String]) -> Option<String> {
+    (!tokens.is_empty()).then(|| format!("youtube:po_token={}", tokens.join(",")))
+}
+
+/// Extractor args for the current environment's PO tokens.
+pub fn ytdlp_extractor_args() -> Option<String> {
+    build_extractor_args(&po_tokens())
 }
 
 /// Cache directory for downloaded YouTube audio.
@@ -254,6 +371,8 @@ async fn download_song(
 ) -> Result<()> {
     std::fs::create_dir_all(cache_dir()).context("cannot create cache dir")?;
     let dest = cached_path(&video_id);
+    // Scratch stem for yt-dlp (`stem.%(ext)s` keeps the true container).
+    let stem = dest.with_extension("dl");
 
     let native = tokio::time::timeout(
         Duration::from_secs(180),
@@ -263,17 +382,71 @@ async fn download_song(
     .map_err(|_| anyhow::anyhow!("download timed out after 180s"))
     .and_then(|r| r);
 
-    if let Err(native_err) = native {
-        let _ = std::fs::remove_file(dest.with_extension("m4a.part"));
-        // Tier 2: yt-dlp handles PO-token challenges and extractor changes
-        // that the native client cannot.
-        if let Err(dlp_err) = download_via_ytdlp(&video_id, &dest) {
-            anyhow::bail!("download failed ({native_err:#}); yt-dlp fallback also failed ({dlp_err:#})");
+    // A native download that cannot be decoded is discarded like any other
+    // bad container, so yt-dlp still gets a chance to supply a playable one.
+    let native_err = match native {
+        Ok(()) => match probe_cached_file(&dest) {
+            Ok(()) => {
+                let _ = tx.send(DownloadProgress::Done { path: dest });
+                return Ok(());
+            }
+            Err(e) => e,
+        },
+        Err(e) => e,
+    };
+    let _ = std::fs::remove_file(&dest);
+    let _ = std::fs::remove_file(dest.with_extension("m4a.part"));
+
+    // Tier 2: yt-dlp restricted to directly-playable containers. A file
+    // that fails the container probe is discarded and tier 3 still runs.
+    if let Ok(path) = download_via_ytdlp(
+        &video_id,
+        "bestaudio[ext=m4a]/bestaudio[ext=mp4]/bestaudio[ext=m4b]",
+        &stem,
+    ) {
+        if probe_cached_file(&path).is_ok() {
+            std::fs::rename(&path, &dest).context("cannot finalize cache file")?;
+            let _ = tx.send(DownloadProgress::Done { path: dest });
+            return Ok(());
         }
+        let _ = std::fs::remove_file(&path);
     }
 
-    // Sanity: make sure Symphonia can actually read what we saved.
-    probe_cached_file(&dest)?;
+    // Tier 3: whatever audio exists (often opus, which mpv streams fine
+    // but Symphonia cannot decode). Transcode it into the cache.
+    let any = match download_via_ytdlp(&video_id, "bestaudio", &stem) {
+        Ok(path) => path,
+        Err(dlp_err) => {
+            remove_scratch(&stem);
+            return Err(anyhow::anyhow!(
+                "download {video_id} failed ({native_err:#}); yt-dlp: {dlp_err:#}"
+            ));
+        }
+    };
+    let finished = (|| -> Result<()> {
+        if is_direct_container(&any) {
+            probe_cached_file(&any)?;
+            std::fs::rename(&any, &dest).context("cannot finalize cache file")?;
+        } else if have_ffmpeg() {
+            let _ = tx.send(DownloadProgress::Started { total_bytes: None });
+            transcode_to_m4a(&any, &dest)?;
+            let _ = std::fs::remove_file(&any);
+            probe_cached_file(&dest)?;
+        } else {
+            let ext = any
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("unknown");
+            anyhow::bail!(
+                "download {video_id}: only {ext} audio is available and ffmpeg is missing — install ffmpeg to cache it (mpv still streams it)"
+            );
+        }
+        Ok(())
+    })();
+    if finished.is_err() {
+        remove_scratch(&stem);
+    }
+    finished?;
 
     let _ = tx.send(DownloadProgress::Done { path: dest });
     Ok(())
@@ -302,17 +475,14 @@ async fn download_native(
         },
     };
 
-    let video =
-        rusty_ytdl::Video::new_with_options(video_id.to_string(), options)
-            .context("invalid video id")?;
+    let video = rusty_ytdl::Video::new_with_options(video_id.to_string(), options)
+        .context("invalid video id")?;
     let dest = cached_path(video_id);
     let tmp = dest.with_extension("m4a.part");
 
     let stream = video.stream().await.context("no playable audio stream")?;
     let total = Some(stream.content_length() as u64).filter(|&n| n > 0);
-    let _ = tx.send(DownloadProgress::Started {
-        total_bytes: total,
-    });
+    let _ = tx.send(DownloadProgress::Started { total_bytes: total });
 
     let mut file = std::fs::File::create(&tmp).context("cannot write cache file")?;
     let mut downloaded: u64 = 0;
@@ -326,69 +496,227 @@ async fn download_native(
     }
     file.flush().ok();
     drop(file);
+    // A throttled network can cut the stream at ~1 MiB while still ending
+    // cleanly. Treat a known-length short read as a failed tier, so the
+    // yt-dlp tiers get a chance instead of caching a truncated track.
+    if let Some(total) = total {
+        if downloaded != total {
+            let _ = std::fs::remove_file(&tmp);
+            anyhow::bail!("native download incomplete ({downloaded} of {total} bytes)");
+        }
+    }
     std::fs::rename(&tmp, &dest).context("cannot finalize cache file")?;
     Ok(())
 }
 
-/// Tier 2: download with the `yt-dlp` binary when installed.
+/// Download with the `yt-dlp` binary when installed, using the given
+/// `-f` format selector. Writes to `stem.%(ext)s` (keeping the true
+/// container) and returns the file yt-dlp actually wrote.
+///
+/// When `BITCHORD_COOKIES` is set, the signed-in TV client is tried first:
+/// YouTube caps anonymous stream URLs at roughly one minute of media (about
+/// 1 MiB of audio) on throttled networks, so only a session gets the whole
+/// track. A refused session falls back to an anonymous attempt once, so a
+/// stale export does not strand public videos.
 ///
 /// The binary is located via `BITCHORD_YTDLP` (used by tests to inject a
-/// fake) or `yt-dlp` on `PATH`. Prefers m4a/mp4 audio since Symphonia cannot
-/// decode Opus; the container probe afterwards rejects anything else.
-fn download_via_ytdlp(video_id: &str, dest: &std::path::Path) -> Result<()> {
-    let cmd =
-        std::env::var("BITCHORD_YTDLP").unwrap_or_else(|_| "yt-dlp".to_string());
-    let url = format!("https://www.youtube.com/watch?v={video_id}");
-    // yt-dlp picks the real extension; we normalize to `dest` afterwards.
-    let stem = dest.with_extension("");
-    let template = format!("{}.%(ext)s", stem.display());
-    let out = std::process::Command::new(&cmd)
-        .args([
-            "--no-playlist",
-            "--no-progress",
-            "--no-warnings",
-            "-f",
-            "bestaudio[ext=m4a]/bestaudio[ext=mp4]/bestaudio",
-            "--socket-timeout",
-            "15",
-            "--retries",
-            "2",
-            "-o",
-            &template,
-            "--",
-            &url,
-        ])
-        .output()
-        .map_err(|e| anyhow::anyhow!("cannot run {cmd}: {e} (is yt-dlp installed?)"))?;
-    if !out.status.success() {
-        let tail = String::from_utf8_lossy(&out.stderr);
-        let tail: Vec<&str> = tail.lines().collect();
-        let tail = tail.last().unwrap_or(&"unknown error");
-        anyhow::bail!("yt-dlp failed: {tail}");
-    }
-    // Find whatever yt-dlp actually wrote and normalize it to `dest`.
-    let written = std::fs::read_dir(stem.parent().unwrap_or(std::path::Path::new(".")))
-        .context("cannot list cache dir")?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .find(|p| {
-            p.file_stem() == stem.file_stem()
-                && p.extension().is_some()
-                && p != dest
-        });
-    match written {
-        Some(src) => {
-            if src != dest {
-                std::fs::rename(&src, dest).context("cannot finalize cache file")?;
+/// fake) or `yt-dlp` on `PATH`.
+fn download_via_ytdlp(
+    video_id: &str,
+    format: &str,
+    stem: &std::path::Path,
+) -> Result<std::path::PathBuf> {
+    // Never resume a scratch file left by an earlier tier or attempt: its
+    // byte range may have come from a different (capped) URL.
+    remove_scratch(stem);
+    let with_cookies = cookie_file().is_some();
+    match run_ytdlp(video_id, format, stem, with_cookies) {
+        Ok(path) => Ok(path),
+        Err(first_err) if with_cookies => {
+            remove_scratch(stem);
+            match run_ytdlp(video_id, format, stem, false) {
+                Ok(path) => Ok(path),
+                Err(retry_err) => {
+                    let combined = format!("{first_err}; anonymous retry failed: {retry_err}");
+                    Err(anyhow::anyhow!(
+                        "yt-dlp failed for {video_id}: {combined}{}",
+                        auth_hint(&retry_err)
+                    ))
+                }
             }
-            Ok(())
         }
-        None if dest.is_file() => Ok(()),
-        None => anyhow::bail!("yt-dlp reported success but wrote no file"),
+        Err(err) => Err(anyhow::anyhow!(
+            "yt-dlp failed for {video_id}: {err}{}",
+            auth_hint(&err)
+        )),
     }
 }
 
-/// Header-only check that the cached file is a supported container.
-fn probe_cached_file(path: &std::path::Path) -> Result<()> {
+/// One yt-dlp invocation. Returns the stderr tail on failure so the caller
+/// can decide whether an anonymous retry is worth it.
+fn run_ytdlp(
+    video_id: &str,
+    format: &str,
+    stem: &std::path::Path,
+    with_cookies: bool,
+) -> std::result::Result<std::path::PathBuf, String> {
+    let cmd = std::env::var("BITCHORD_YTDLP").unwrap_or_else(|_| "yt-dlp".to_string());
+    let url = format!("https://www.youtube.com/watch?v={video_id}");
+    let template = format!("{}.%(ext)s", stem.display());
+    let mut args: Vec<String> = vec![
+        "--no-playlist".into(),
+        "--no-progress".into(),
+        "--no-warnings".into(),
+        "-f".into(),
+        format.into(),
+        "--socket-timeout".into(),
+        "15".into(),
+        "--retries".into(),
+        "2".into(),
+    ];
+    // YouTube's current player needs the EJS challenge solver for the
+    // authenticated TV client; without it yt-dlp may find only images.
+    if let Some(runtime) = js_runtime() {
+        args.push("--js-runtimes".into());
+        args.push(runtime);
+        args.push("--remote-components".into());
+        args.push("ejs:github".into());
+    }
+    if with_cookies {
+        if let Some(cookies) = cookie_file() {
+            args.push("--cookies".into());
+            args.push(cookies);
+        }
+    }
+    if let Some(extractor_args) = ytdlp_extractor_args() {
+        args.push("--extractor-args".into());
+        args.push(extractor_args);
+    }
+    args.push("-o".into());
+    args.push(template);
+    args.push("--".into());
+    args.push(url);
+    let out = std::process::Command::new(&cmd)
+        .args(&args)
+        .output()
+        .map_err(|e| format!("cannot run {cmd}: {e} (is yt-dlp installed?)"))?;
+    if !out.status.success() {
+        // Last few non-empty stderr lines: the first lines are progress
+        // noise, the last line alone is often truncated context.
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        let lines: Vec<&str> = stderr.lines().filter(|l| !l.trim().is_empty()).collect();
+        let n = lines.len().saturating_sub(3);
+        let tail = lines[n..].join(" / ").chars().take(300).collect::<String>();
+        return Err(if tail.is_empty() {
+            "unknown error".to_string()
+        } else {
+            tail
+        });
+    }
+    find_written(stem).ok_or_else(|| "yt-dlp reported success but wrote no file".to_string())
+}
+
+/// Files in the cache dir whose name starts with `<stem>.` and is not a
+/// yt-dlp temp sidecar. The stem itself already ends in `.dl`, so comparing
+/// `file_stem()` would never match `<id>.dl.m4a` — compare the prefix.
+fn find_written(stem: &std::path::Path) -> Option<std::path::PathBuf> {
+    let parent = stem.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let stem_name = stem.file_name()?.to_string_lossy();
+    let prefix = format!("{stem_name}.");
+    std::fs::read_dir(parent)
+        .ok()?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(&prefix))
+                && !matches!(
+                    p.extension().and_then(|e| e.to_str()),
+                    Some("part" | "ytdl")
+                )
+        })
+        .max_by_key(|p| p.metadata().and_then(|m| m.modified()).ok())
+}
+
+/// Delete yt-dlp scratch downloads for `stem` after a failed cache fill, so
+/// partial files neither pile up nor show up as bogus tracks on the next scan.
+fn remove_scratch(stem: &std::path::Path) {
+    let Some(parent) = stem.parent() else { return };
+    let Some(name) = stem.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    let prefix = format!("{name}.");
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for path in entries.filter_map(|e| e.ok().map(|e| e.path())) {
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with(&prefix))
+        {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// True when a signed-in attempt failed in a way an anonymous retry might
+/// survive: a stale cookie export, a format only the web client mints, or an
+/// actual login/age gate. A 403, network error or missing JS solver is not
+/// included — anonymous would fail the same way.
+pub fn session_refused(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    [
+        "sign in",
+        "log in",
+        "login",
+        "confirm your age",
+        "age-restricted",
+        "age restricted",
+        "premium",
+        "members-only",
+        "members only",
+        "private video",
+        "join this channel",
+        "page needs to be reloaded",
+        "requested format is not available",
+        "only images are available",
+    ]
+    .iter()
+    .any(|k| lower.contains(k))
+}
+
+/// True when ffmpeg is available for audio transcoding.
+fn have_ffmpeg() -> bool {
+    std::process::Command::new("ffmpeg")
+        .arg("-version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+/// Transcode any audio ffmpeg reads into AAC-in-MP4 that Symphonia eats.
+fn transcode_to_m4a(src: &std::path::Path, dest: &std::path::Path) -> Result<()> {
+    let out = std::process::Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+        .arg(src)
+        .args(["-vn", "-c:a", "aac", "-movflags", "+faststart"])
+        .arg(dest)
+        .output()
+        .context("cannot run ffmpeg (is it installed?)")?;
+    if !out.status.success() {
+        let tail = String::from_utf8_lossy(&out.stderr);
+        anyhow::bail!(
+            "ffmpeg transcode failed: {}",
+            tail.lines().last().unwrap_or(&"unknown error")
+        );
+    }
+    Ok(())
+}
+
+/// Header-only probe with an optional format hint. No hint sniffs every
+/// registered reader — the right check for addon/unknown containers.
+fn probe_with_hint(path: &std::path::Path, hint_ext: Option<&str>) -> Result<()> {
     use symphonia::core::formats::FormatOptions;
     use symphonia::core::io::MediaSourceStream;
     use symphonia::core::meta::MetadataOptions;
@@ -397,16 +725,35 @@ fn probe_cached_file(path: &std::path::Path) -> Result<()> {
     let file = std::fs::File::open(path).context("cannot reopen cache file")?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
     let mut hint = Hint::new();
-    hint.with_extension("m4a");
+    if let Some(ext) = hint_ext {
+        hint.with_extension(ext);
+    }
     symphonia::default::get_probe()
-        .format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default())
+        .format(
+            &hint,
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
         .context("downloaded audio uses an unsupported container")?;
     Ok(())
+}
+
+/// Header-only check that the cached file is the expected container.
+fn probe_cached_file(path: &std::path::Path) -> Result<()> {
+    probe_with_hint(path, Some("m4a"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Serializes tests that touch auth env vars shared with the mpv tests.
+    fn env_guard() -> std::sync::MutexGuard<'static, ()> {
+        crate::test_support::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
 
     #[test]
     fn parses_api_duration_labels() {
@@ -420,10 +767,7 @@ mod tests {
 
     #[test]
     fn cache_paths_are_stable() {
-        assert_eq!(
-            cached_path("abc123"),
-            cache_dir().join("abc123.m4a")
-        );
+        assert_eq!(cached_path("abc123"), cache_dir().join("abc123.m4a"));
     }
 
     #[test]
@@ -467,8 +811,10 @@ mod tests {
         // Hey Jude (official video): known to serve an m4a stream.
         let rx = client.download("A_MjCqQoLLA".to_string());
         let mut done = None;
-        for _ in 0..120 {
-            match rx.recv_timeout(Duration::from_secs(10)) {
+        // Native extraction can spend a while before falling through to
+        // yt-dlp, so allow a generous silent gap between progress events.
+        for _ in 0..40 {
+            match rx.recv_timeout(Duration::from_secs(30)) {
                 Ok(DownloadProgress::Done { path }) => {
                     done = Some(path);
                     break;
