@@ -39,22 +39,39 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
     let title = match app.mode {
         Mode::Search => format!("♪ BitChord  / {}", app.search),
-        _ => format!("♪ BitChord — {}", app.source.label()),
+        _ => format!("♪ BitChord — {}", app.source_label()),
     };
     let context = match app.source {
         Source::Local => app.music_dir.clone(),
         Source::YouTube if app.yt_searching => "searching…".to_string(),
         Source::YouTube => "cached downloads + search results".to_string(),
+        Source::Addon(_) if app.addon_searching => "searching…".to_string(),
+        Source::Addon(_) => "addon results".to_string(),
     };
-    let mut spans = vec![
-        tab_span("[1] Local", app.source == Source::Local),
-        Span::styled("  ", Style::default()),
-        tab_span("[2] YouTube", app.source == Source::YouTube),
-        Span::styled(
-            format!("  •  {} shown  •  {context}  •  / search  •  ? help", app.visible_len()),
-            Style::default().fg(Color::Gray),
-        ),
+    let mut spans = Vec::new();
+    let mut tabs: Vec<(String, bool)> = vec![
+        ("[1] Local".to_string(), app.source == Source::Local),
+        ("[2] YouTube".to_string(), app.source == Source::YouTube),
     ];
+    for (i, addon) in app.addons.iter().enumerate() {
+        tabs.push((
+            format!("[{}] {}", i + 3, addon.name),
+            app.source == Source::Addon(i),
+        ));
+    }
+    for (n, (label, active)) in tabs.into_iter().enumerate() {
+        if n > 0 {
+            spans.push(Span::styled("  ", Style::default()));
+        }
+        spans.push(tab_span(&label, active));
+    }
+    spans.push(Span::styled(
+        format!(
+            "  •  {} shown  •  {context}  •  / search  •  ? help",
+            app.visible_len()
+        ),
+        Style::default().fg(Color::Gray),
+    ));
     if app.mode == Mode::Search {
         spans.push(Span::styled(
             "  •  type to filter, Enter done",
@@ -99,6 +116,7 @@ fn draw_library(frame: &mut Frame, area: Rect, app: &mut App) {
         let hint = match app.source {
             Source::Local => "Put audio files in your music dir, then press R to rescan.",
             Source::YouTube => "Press / and Enter to search YouTube Music.",
+            Source::Addon(_) => "Press / and Enter to search this addon.",
         };
         let msg = Paragraph::new(vec![
             Line::from("No tracks match."),
@@ -252,7 +270,7 @@ fn draw_side(frame: &mut Frame, area: Rect, app: &App) {
     lines.push(Line::from(""));
     let shuffle = if app.shuffle { "on" } else { "off" };
     for (k, v) in [
-        ("source", app.source.label().to_string()),
+        ("source", app.source_label()),
         ("volume", format!("{}%", (app.player.volume() * 100.0).round() as i32)),
         ("shuffle", shuffle.to_string()),
         ("repeat", app.repeat.label().to_string()),
@@ -351,7 +369,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
 
     frame.render_widget(
         Paragraph::new(Line::from(vec![Span::styled(
-            "1/2 sources • Enter play • Space pause • n/p next/prev • ←/→ seek • -/= vol • s shuffle • r repeat • R rescan • ? help • q quit",
+            "1-9 sources • Enter play • Space pause • n/p next/prev • ←/→ seek • -/= vol • s shuffle • r repeat • R rescan • ? help • q quit",
             Style::default().fg(Color::DarkGray),
         )])),
         chunks[1],
@@ -441,7 +459,7 @@ fn draw_help(frame: &mut Frame, area: Rect) {
     let popup = centered_rect(60, 70, area);
     frame.render_widget(Clear, popup);
     let rows = vec![
-        ("1 / 2", "local library / YouTube Music"),
+        ("1–9", "switch source (local / YouTube / addons)"),
         ("j/k or ↑/↓", "move selection"),
         ("g / G", "jump to top / bottom"),
         ("Enter", "play selected track"),

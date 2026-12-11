@@ -25,6 +25,8 @@ pub enum TrackSource {
     Local,
     /// A YouTube Music song, cached (or to be cached) by video id.
     YouTube { video_id: String },
+    /// A song from an addon source, cached (or to be fetched) by id.
+    Addon { addon: String, id: String },
 }
 
 /// One playable track in the library.

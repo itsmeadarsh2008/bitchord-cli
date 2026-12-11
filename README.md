@@ -59,6 +59,27 @@ Keys:
 - Unauthenticated search is rate-limited by Google; cached downloads keep
   working offline.
 
+## Addons (pluggable sources)
+
+Like upstream BitChord's module sources, extra music sources are external
+executables. Drop one into `~/.config/bitchord/addons/` (or set
+`BITCHORD_ADDONS` to a colon-separated list of directories), make it
+executable, and it appears as a new tab (`3`–`9`; `R` re-discovers).
+
+Protocol (`<addon> …`):
+
+- `info` → `{"name": "...", "version": "..."}` (health check)
+- `search "<query>"` → JSON array of
+  `{"id", "title", "artist", "album", "duration", "detail"}`
+  (only `id`/`title` required; `duration` is a `m:ss` label)
+- `fetch <id> <dest>` → download audio to `dest`, exit 0 on success
+  (any Symphonia-readable container; cached under
+  `~/.cache/bitchord/addons/<name>/`)
+
+Searches and fetches time out after 20s / 180s and report errors in the
+footer instead of hanging. An example addon using `yt-dlp` lives in
+[`examples/ytsearch-addon.sh`](examples/ytsearch-addon.sh).
+
 ## License
 
 AGPL-3.0-or-later, same as the main BitChord project.

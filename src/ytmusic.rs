@@ -456,14 +456,8 @@ mod tests {
     #[ignore]
     fn live_download_caches_playable_audio() {
         let client = YtClient::new().expect("client");
-        let rx = client.search("Beatles Hey Jude".to_string());
-        let outcome = rx.recv_timeout(Duration::from_secs(30)).expect("outcome");
-        let songs = match outcome {
-            SearchOutcome::Ok { songs } => songs,
-            SearchOutcome::Err { message } => panic!("search failed: {message}"),
-        };
-        assert!(!songs.is_empty(), "expected songs");
-        let rx = client.download(songs[0].video_id.clone());
+        // Hey Jude (official video): known to serve an m4a stream.
+        let rx = client.download("A_MjCqQoLLA".to_string());
         let mut done = None;
         for _ in 0..120 {
             match rx.recv_timeout(Duration::from_secs(10)) {

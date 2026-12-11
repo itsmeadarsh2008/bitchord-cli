@@ -3,6 +3,7 @@
 //! Browse and play a local music library from the terminal: Symphonia
 //! decodes (mp3/flac/ogg/opus/wav/m4a/…), CPAL plays, Ratatui renders.
 
+mod addons;
 mod app;
 mod library;
 mod player;
@@ -153,14 +154,14 @@ fn handle_key(
                 app.mode = Mode::Normal;
             }
             KeyCode::Enter => {
-                if app.source == Source::YouTube {
-                    // Fire the online search, then keep the query as the
+                let query = app.search.clone();
+                app.mode = Mode::Normal;
+                match app.source {
+                    // Fire the remote search, then keep the query as the
                     // local filter over the incoming results.
-                    let query = app.search.clone();
-                    app.mode = Mode::Normal;
-                    app.yt_search_now(query);
-                } else {
-                    app.mode = Mode::Normal;
+                    Source::YouTube => app.yt_search_now(query),
+                    Source::Addon(i) => app.addon_search_now(i, query),
+                    Source::Local => {}
                 }
             }
             KeyCode::Backspace => {
@@ -194,8 +195,10 @@ fn handle_key(
     match code {
         KeyCode::Char('q') => return true,
         KeyCode::Char('?') => app.mode = Mode::Help,
-        KeyCode::Char('1') => app.set_source(Source::Local),
-        KeyCode::Char('2') => app.set_source(Source::YouTube),
+        KeyCode::Char(c @ '1'..='9') => {
+            let n = (c as u8 - b'0') as usize;
+            app.set_source_by_index(n);
+        }
         KeyCode::Char('j') | KeyCode::Down => app.move_down(if shift { 10 } else { 1 }),
         KeyCode::Char('k') | KeyCode::Up => app.move_up(if shift { 10 } else { 1 }),
         KeyCode::Char('g') => app.move_top(),
@@ -232,13 +235,11 @@ fn handle_key(
         KeyCode::Char('/') => {
             app.mode = Mode::Search;
         }
-        KeyCode::Char('R') => {
-            if app.source == Source::Local {
-                app.rescan(music_path);
-            } else {
-                app.reload_cache();
-            }
-        }
+        KeyCode::Char('R') => match app.source {
+            Source::Local => app.rescan(music_path),
+            Source::YouTube => app.reload_cache(),
+            Source::Addon(_) => app.reload_addons(),
+        },
         KeyCode::Esc => {
             if !app.search.is_empty() {
                 app.set_search(String::new());

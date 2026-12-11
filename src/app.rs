@@ -7,10 +7,12 @@
 //! background threads; their results arrive over channels pumped each tick.
 
 use std::sync::mpsc;
+use std::time::Instant;
 
 use rand::seq::SliceRandom;
 use rand::thread_rng;
 
+use crate::addons::{self, Addon, AddonSearchOutcome};
 use crate::library::{Track, TrackSource};
 use crate::player::{Player, PlayerEvent};
 use crate::ytmusic::{self, DownloadProgress, SearchOutcome, YtClient};
@@ -53,15 +55,8 @@ pub enum Source {
     Local,
     /// YouTube Music: cached downloads plus search results.
     YouTube,
-}
-
-impl Source {
-    pub fn label(self) -> &'static str {
-        match self {
-            Source::Local => "Local",
-            Source::YouTube => "YouTube Music",
-        }
-    }
+    /// One discovered addon, by index into [`App::addons`].
+    Addon(usize),
 }
 
 /// Transient UI mode: normal browsing, typing a search, or help overlay.
@@ -79,6 +74,10 @@ pub struct App {
     pub tracks: Vec<Track>,
     /// YouTube tracks: cached downloads, replaced by search results.
     pub yt_tracks: Vec<Track>,
+    /// Discovered addons (extra sources).
+    pub addons: Vec<Addon>,
+    /// Current addon source's tracks (search results).
+    pub addon_tracks: Vec<Track>,
     /// Indices into the active list surviving the current search filter.
     visible: Vec<usize>,
     /// Position inside `visible` (the highlighted row).
@@ -100,7 +99,12 @@ pub struct App {
     yt_search: Option<(String, mpsc::Receiver<SearchOutcome>)>,
     /// True while a YouTube search is in flight.
     pub yt_searching: bool,
+    addon_search: Option<(usize, mpsc::Receiver<AddonSearchOutcome>, Instant)>,
+    /// True while an addon search is in flight.
+    pub addon_searching: bool,
     download: Option<mpsc::Receiver<DownloadProgress>>,
+    /// When the current download started (both YT and addon fetches).
+    download_since: Option<Instant>,
     /// Track waiting for its download to finish.
     pending: Option<(Source, Track)>,
     /// Latest download status line ("buffering… 45%").
@@ -115,6 +119,8 @@ impl App {
             visible: (0..tracks.len()).collect(),
             tracks,
             yt_tracks: ytmusic::load_cache(),
+            addons: addons::discover(),
+            addon_tracks: Vec::new(),
             selected: 0,
             current: None,
             source: Source::Local,
@@ -128,7 +134,10 @@ impl App {
             yt_client: None,
             yt_search: None,
             yt_searching: false,
+            addon_search: None,
+            addon_searching: false,
             download: None,
+            download_since: None,
             pending: None,
             dl_status: None,
         };
@@ -142,6 +151,35 @@ impl App {
         match self.source {
             Source::Local => &self.tracks,
             Source::YouTube => &self.yt_tracks,
+            Source::Addon(_) => &self.addon_tracks,
+        }
+    }
+
+    /// Display name of the current source (addon names included).
+    pub fn source_label(&self) -> String {
+        match self.source {
+            Source::Local => "Local".to_string(),
+            Source::YouTube => "YouTube Music".to_string(),
+            Source::Addon(i) => self
+                .addons
+                .get(i)
+                .map(|a| a.name.clone())
+                .unwrap_or_else(|| format!("addon{i}")),
+        }
+    }
+
+    /// Switch by tab number (`1` = Local, `2` = YouTube, `3+` = addons).
+    /// Out-of-range numbers are ignored.
+    pub fn set_source_by_index(&mut self, n: usize) {
+        if n == 1 {
+            self.set_source(Source::Local);
+        } else if n == 2 {
+            self.set_source(Source::YouTube);
+        } else if n >= 3 {
+            let i = n - 3;
+            if i < self.addons.len() {
+                self.set_source(Source::Addon(i));
+            }
         }
     }
 
@@ -154,14 +192,20 @@ impl App {
         self.source = source;
         self.selected = 0;
         self.download = None;
+        self.download_since = None;
         self.pending = None;
         self.dl_status = None;
         self.set_search(String::new());
-        if source == Source::YouTube && self.yt_tracks.is_empty() {
-            self.message = Some("YouTube Music — press / and Enter to search".to_string());
-        } else {
-            self.message = None;
-        }
+        let empty_hint = match source {
+            Source::YouTube if self.yt_tracks.is_empty() => {
+                Some("YouTube Music — press / and Enter to search".to_string())
+            }
+            Source::Addon(_) if self.addon_tracks.is_empty() => {
+                Some(format!("{} — press / and Enter to search", self.source_label()))
+            }
+            _ => None,
+        };
+        self.message = empty_hint;
     }
 
     /// Lazily create the YouTube client (touches the network). Returns false
@@ -202,6 +246,48 @@ impl App {
         self.yt_tracks = ytmusic::load_cache();
         self.apply_filter();
         self.message = Some(format!("{} cached download(s)", self.yt_tracks.len()));
+    }
+
+    /// Fire an addon search in the background.
+    pub fn addon_search_now(&mut self, index: usize, query: String) {
+        if query.trim().is_empty() {
+            return;
+        }
+        let Some(addon) = self.addons.get(index).cloned() else {
+            return;
+        };
+        // Only one addon search at a time; the newest query wins.
+        self.addon_search = Some((
+            index,
+            addons::search(addon.clone(), query.clone()),
+            Instant::now(),
+        ));
+        self.addon_searching = true;
+        self.message = Some(format!("searching {} for “{query}”…", addon.name));
+    }
+
+    /// Re-discover addon executables and health-check them (fast, no network).
+    pub fn reload_addons(&mut self) {
+        self.addons = addons::discover();
+        if let Source::Addon(i) = self.source {
+            if i >= self.addons.len() {
+                self.set_source(Source::Local);
+                self.message = Some("addon gone — back to Local".to_string());
+                return;
+            }
+        }
+        let mut parts = Vec::new();
+        for addon in &self.addons {
+            match addons::info(addon) {
+                Some((_, version)) => parts.push(format!("{} {version}", addon.name)),
+                None => parts.push(format!("{} (unhealthy)", addon.name)),
+            }
+        }
+        self.message = Some(if parts.is_empty() {
+            "no addons installed (see README)".to_string()
+        } else {
+            format!("addons: {}", parts.join(", "))
+        });
     }
 
     /// Row the highlight marker should sit on, if the loaded track is in the
@@ -321,18 +407,19 @@ impl App {
         }
     }
 
-    /// Play one index of the given source list, downloading first when the
-    /// YouTube audio is not cached yet.
+    /// Play one index of the given source list, fetching first when the
+    /// remote audio is not cached yet.
     pub fn play_at(&mut self, source: Source, idx: usize) {
         let list = match source {
             Source::Local => &self.tracks,
             Source::YouTube => &self.yt_tracks,
+            Source::Addon(_) => &self.addon_tracks,
         };
         let Some(track) = list.get(idx).cloned() else {
             return;
         };
-        if let TrackSource::YouTube { video_id } = &track.source {
-            if !ytmusic::is_cached(video_id) {
+        match &track.source {
+            TrackSource::YouTube { video_id } if !ytmusic::is_cached(video_id) => {
                 if !self.ensure_yt_client() {
                     return;
                 }
@@ -341,14 +428,31 @@ impl App {
                     .as_ref()
                     .expect("client")
                     .download(video_id.clone());
-                self.download = Some(rx);
-                self.pending = Some((source, track));
-                self.dl_status = Some("buffering…".to_string());
-                self.message = None;
-                return;
+                self.begin_fetch(source, track, rx);
             }
+            TrackSource::Addon { addon, id } if !addons::is_cached(addon, id) => {
+                let Some(handle) = self.addons.iter().find(|a| &a.name == addon).cloned() else {
+                    self.message = Some(format!("addon `{addon}` is no longer installed"));
+                    return;
+                };
+                let rx = addons::fetch(handle, id.clone());
+                self.begin_fetch(source, track, rx);
+            }
+            _ => self.start_playback(source, idx, &track),
         }
-        self.start_playback(source, idx, &track);
+    }
+
+    fn begin_fetch(
+        &mut self,
+        source: Source,
+        track: Track,
+        rx: mpsc::Receiver<DownloadProgress>,
+    ) {
+        self.download = Some(rx);
+        self.download_since = Some(Instant::now());
+        self.pending = Some((source, track));
+        self.dl_status = Some("buffering…".to_string());
+        self.message = None;
     }
 
     fn start_playback(&mut self, source: Source, idx: usize, track: &Track) {
@@ -425,13 +529,54 @@ impl App {
         }
     }
 
-    /// Pump backend + YouTube events; call once per UI tick.
+    /// Pump backend + source events; call once per UI tick.
     pub fn pump_events(&mut self) {
         for event in self.player.poll_events() {
             self.on_player_event(event);
         }
         self.pump_yt_search();
+        self.pump_addon_search();
         self.pump_download();
+    }
+
+    fn pump_addon_search(&mut self) {
+        let Some((index, rx, since)) = self.addon_search.take() else {
+            return;
+        };
+        if since.elapsed() > addons::search_timeout() {
+            self.addon_searching = false;
+            self.message = Some("addon search timed out".to_string());
+            return;
+        }
+        match rx.try_recv() {
+            Ok(AddonSearchOutcome::Ok { songs }) => {
+                self.addon_searching = false;
+                let addon = self
+                    .addons
+                    .get(index)
+                    .map(|a| a.name.clone())
+                    .unwrap_or_default();
+                let n = songs.len();
+                self.addon_tracks =
+                    songs.iter().map(|s| s.to_track(&addon)).collect();
+                if matches!(self.source, Source::Addon(i) if i == index) {
+                    self.selected = 0;
+                    self.apply_filter();
+                }
+                self.message = Some(format!("{n} result(s) from {addon}"));
+            }
+            Ok(AddonSearchOutcome::Err { message }) => {
+                self.addon_searching = false;
+                self.message = Some(message);
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                self.addon_search = Some((index, rx, since));
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.addon_searching = false;
+                self.message = Some("addon search failed: worker gone".to_string());
+            }
+        }
     }
 
     fn pump_yt_search(&mut self) {
@@ -467,20 +612,31 @@ impl App {
         let Some(rx) = self.download.take() else {
             return;
         };
+        if self
+            .download_since
+            .is_some_and(|t| t.elapsed() > addons::fetch_timeout())
+        {
+            self.download_since = None;
+            self.pending = None;
+            self.dl_status = None;
+            self.message = Some("download timed out".to_string());
+            return;
+        }
         let mut done_path: Option<std::path::PathBuf> = None;
         let mut failed: Option<String> = None;
-        for progress in rx.try_iter() {
-            match progress {
-                DownloadProgress::Started { total_bytes } => {
+        let mut disconnected = false;
+        loop {
+            match rx.try_recv() {
+                Ok(DownloadProgress::Started { total_bytes }) => {
                     self.dl_status = Some(match total_bytes {
                         Some(t) => format!("buffering… ({:.1} MB)", t as f64 / 1e6),
                         None => "buffering…".to_string(),
                     });
                 }
-                DownloadProgress::Progress {
+                Ok(DownloadProgress::Progress {
                     downloaded_bytes,
                     total_bytes,
-                } => {
+                }) => {
                     self.dl_status = Some(match total_bytes {
                         Some(total) if total > 0 => {
                             let pct =
@@ -490,21 +646,31 @@ impl App {
                         _ => format!("buffering… {:.1} MB", downloaded_bytes as f64 / 1e6),
                     });
                 }
-                DownloadProgress::Done { path } => {
+                Ok(DownloadProgress::Done { path }) => {
                     done_path = Some(path);
                 }
-                DownloadProgress::Failed { message } => {
+                Ok(DownloadProgress::Failed { message }) => {
                     failed = Some(message);
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
                 }
             }
         }
+        if failed.is_none() && done_path.is_none() && disconnected {
+            failed = Some("download failed: worker gone".to_string());
+        }
         if let Some(message) = failed {
             self.download = None;
+            self.download_since = None;
             self.pending = None;
             self.dl_status = None;
             self.message = Some(message);
         } else if let Some(path) = done_path {
             self.download = None;
+            self.download_since = None;
             self.dl_status = None;
             if let Some((src, track)) = self.pending.take() {
                 if track.path == path {
@@ -512,6 +678,7 @@ impl App {
                     let idx = match src {
                         Source::Local => self.tracks.iter().position(|t| t.path == path),
                         Source::YouTube => self.yt_tracks.iter().position(|t| t.path == path),
+                        Source::Addon(_) => self.addon_tracks.iter().position(|t| t.path == path),
                     };
                     match idx {
                         Some(i) => self.start_playback(src, i, &track),
@@ -533,6 +700,7 @@ impl App {
         match src {
             Source::Local => self.tracks.get(idx),
             Source::YouTube => self.yt_tracks.get(idx),
+            Source::Addon(_) => self.addon_tracks.get(idx),
         }
     }
 
@@ -680,6 +848,74 @@ mod tests {
         // Back to local restores the full list.
         app.set_source(Source::Local);
         assert_eq!(app.visible_len(), 3);
+    }
+
+    #[test]
+    fn addon_search_outcome_fills_addon_tracks_offline() {
+        use crate::addons::AddonSong;
+        use std::time::Instant;
+
+        let mut app = test_app();
+        app.addons = vec![crate::addons::Addon {
+            name: "demo".to_string(),
+            cmd: PathBuf::from("/bin/true"),
+        }];
+        let (tx, rx) = mpsc::channel();
+        app.addon_search = Some((0, rx, Instant::now()));
+        app.addon_searching = true;
+        tx.send(crate::addons::AddonSearchOutcome::Ok {
+            songs: vec![AddonSong {
+                id: "x1".to_string(),
+                title: "Addon Hit".to_string(),
+                artist: "Someone".to_string(),
+                album: String::new(),
+                duration: "1:00".to_string(),
+                detail: "demo".to_string(),
+            }],
+        })
+        .unwrap();
+        app.set_source(Source::Addon(0));
+        app.pump_events();
+        assert!(!app.addon_searching);
+        assert_eq!(app.addon_tracks.len(), 1);
+        assert_eq!(app.addon_tracks[0].title, "Addon Hit");
+        assert!(matches!(
+            app.addon_tracks[0].source,
+            TrackSource::Addon { .. }
+        ));
+    }
+
+    #[test]
+    fn addon_fetch_done_starts_playback() {
+        use crate::addons::AddonSong;
+
+        // Sandbox the addon cache so the real ~/.cache is untouched.
+        let sandbox = std::env::temp_dir().join("bitchord-test-app-addon");
+        std::env::set_var("BITCHORD_CACHE", &sandbox);
+        let mut app = test_app();
+        app.addons = vec![crate::addons::Addon {
+            name: "demo".to_string(),
+            cmd: PathBuf::from("/bin/true"),
+        }];
+        let track = AddonSong {
+            id: "x1".to_string(),
+            title: "Cached Hit".to_string(),
+            artist: "Someone".to_string(),
+            album: String::new(),
+            duration: "1:00".to_string(),
+            detail: String::new(),
+        }
+        .to_track("demo");
+        // Pretend the file is cached: play_at goes straight to playback.
+        std::fs::create_dir_all(track.path.parent().unwrap()).unwrap();
+        std::fs::write(&track.path, b"fake-audio-bytes").unwrap();
+        app.addon_tracks = vec![track];
+        app.set_source(Source::Addon(0));
+        app.play_selected();
+        assert!(app.pending.is_none());
+        assert!(app.is_playing() || app.current_track().is_some());
+        std::env::remove_var("BITCHORD_CACHE");
+        std::fs::remove_dir_all(&sandbox).ok();
     }
 
     #[test]
