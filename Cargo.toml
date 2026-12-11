@@ -18,14 +18,18 @@ anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 crossterm = "0.28"
 cpal = "0.15"
-ratatui = "0.29"
+ratatui = "0.30"
 serde_json = "1"
 symphonia = { version = "0.5", features = ["aac", "mp3", "alac", "isomp4", "aiff"] }
+symphonia-metadata = "0.5"
 walkdir = "2"
 rand = "0.8"
 ytmapi-rs = { version = "0.4", features = ["reqwest", "rustls"] }
 rusty_ytdl = "0.7"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros"] }
+image = { version = "0.25.6", default-features = false, features = ["jpeg", "png"] }
+ratatui-image = { version = "12", default-features = false, features = ["crossterm", "image-defaults"] }
+icy_sixel = "0.5"
 
 [profile.release]
 opt-level = 3
