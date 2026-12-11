@@ -1,0 +1,714 @@
+//! App state: library, selection, queue movement and player orchestration.
+//!
+//! The [`App`] owns the local [`Track`] list, the YouTube Music results, and
+//! the [`Player`] backend. It translates UI intents (play selected, next,
+//! search, …) into player calls and turns [`PlayerEvent`]s (track ended,
+//! errors) into state changes. YouTube search and downloads run on
+//! background threads; their results arrive over channels pumped each tick.
+
+use std::sync::mpsc;
+
+use rand::seq::SliceRandom;
+use rand::thread_rng;
+
+use crate::library::{Track, TrackSource};
+use crate::player::{Player, PlayerEvent};
+use crate::ytmusic::{self, DownloadProgress, SearchOutcome, YtClient};
+
+/// Repeat behaviour after the queue ends (or per track).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RepeatMode {
+    /// Stop after the last track.
+    #[default]
+    Off,
+    /// Loop the whole queue.
+    All,
+    /// Replay the current track.
+    One,
+}
+
+impl RepeatMode {
+    pub fn cycle(self) -> Self {
+        match self {
+            RepeatMode::Off => RepeatMode::All,
+            RepeatMode::All => RepeatMode::One,
+            RepeatMode::One => RepeatMode::Off,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            RepeatMode::Off => "off",
+            RepeatMode::All => "all",
+            RepeatMode::One => "one",
+        }
+    }
+}
+
+/// Which music source the list view is showing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Source {
+    /// Files scanned from disk.
+    #[default]
+    Local,
+    /// YouTube Music: cached downloads plus search results.
+    YouTube,
+}
+
+impl Source {
+    pub fn label(self) -> &'static str {
+        match self {
+            Source::Local => "Local",
+            Source::YouTube => "YouTube Music",
+        }
+    }
+}
+
+/// Transient UI mode: normal browsing, typing a search, or help overlay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Mode {
+    #[default]
+    Normal,
+    Search,
+    Help,
+}
+
+/// Central application state.
+pub struct App {
+    /// Local tracks, in scan order.
+    pub tracks: Vec<Track>,
+    /// YouTube tracks: cached downloads, replaced by search results.
+    pub yt_tracks: Vec<Track>,
+    /// Indices into the active list surviving the current search filter.
+    visible: Vec<usize>,
+    /// Position inside `visible` (the highlighted row).
+    pub selected: usize,
+    /// Loaded track: (source list, index into it).
+    current: Option<(Source, usize)>,
+    /// Which source the list view is showing.
+    pub source: Source,
+    pub player: Player,
+    pub shuffle: bool,
+    pub repeat: RepeatMode,
+    pub mode: Mode,
+    pub search: String,
+    /// Last backend error / status line for the footer.
+    pub message: Option<String>,
+    /// Directory the local library was scanned from (for the header/rescan).
+    pub music_dir: String,
+    yt_client: Option<YtClient>,
+    yt_search: Option<(String, mpsc::Receiver<SearchOutcome>)>,
+    /// True while a YouTube search is in flight.
+    pub yt_searching: bool,
+    download: Option<mpsc::Receiver<DownloadProgress>>,
+    /// Track waiting for its download to finish.
+    pending: Option<(Source, Track)>,
+    /// Latest download status line ("buffering… 45%").
+    pub dl_status: Option<String>,
+}
+
+impl App {
+    pub fn new(tracks: Vec<Track>, music_dir: String, shuffle: bool, volume: f32) -> Self {
+        let player = Player::new();
+        player.set_volume(volume);
+        let mut app = Self {
+            visible: (0..tracks.len()).collect(),
+            tracks,
+            yt_tracks: ytmusic::load_cache(),
+            selected: 0,
+            current: None,
+            source: Source::Local,
+            player,
+            shuffle,
+            repeat: RepeatMode::default(),
+            mode: Mode::Normal,
+            search: String::new(),
+            message: None,
+            music_dir,
+            yt_client: None,
+            yt_search: None,
+            yt_searching: false,
+            download: None,
+            pending: None,
+            dl_status: None,
+        };
+        app.apply_filter();
+        app
+    }
+
+    // -- sources ----------------------------------------------------------------
+
+    fn active_list(&self) -> &Vec<Track> {
+        match self.source {
+            Source::Local => &self.tracks,
+            Source::YouTube => &self.yt_tracks,
+        }
+    }
+
+    /// Switch the visible source, resetting selection and cancelling any
+    /// in-flight download (its track belongs to the other list).
+    pub fn set_source(&mut self, source: Source) {
+        if self.source == source {
+            return;
+        }
+        self.source = source;
+        self.selected = 0;
+        self.download = None;
+        self.pending = None;
+        self.dl_status = None;
+        self.set_search(String::new());
+        if source == Source::YouTube && self.yt_tracks.is_empty() {
+            self.message = Some("YouTube Music — press / and Enter to search".to_string());
+        } else {
+            self.message = None;
+        }
+    }
+
+    /// Lazily create the YouTube client (touches the network). Returns false
+    /// and sets a message when YouTube is unreachable; local playback is
+    /// unaffected.
+    fn ensure_yt_client(&mut self) -> bool {
+        if self.yt_client.is_none() {
+            match YtClient::new() {
+                Ok(c) => self.yt_client = Some(c),
+                Err(e) => {
+                    self.message = Some(format!("YouTube unavailable: {e:#}"));
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Fire a YouTube Music search in the background.
+    pub fn yt_search_now(&mut self, query: String) {
+        if query.trim().is_empty() {
+            return;
+        }
+        if !self.ensure_yt_client() {
+            return;
+        }
+        // Only one search at a time; the newest query wins.
+        self.yt_search = Some((
+            query.clone(),
+            self.yt_client.as_ref().expect("client").search(query.clone()),
+        ));
+        self.yt_searching = true;
+        self.message = Some(format!("searching YouTube Music for “{query}”…"));
+    }
+
+    /// Reload cached downloads into the YouTube list (offline-friendly).
+    pub fn reload_cache(&mut self) {
+        self.yt_tracks = ytmusic::load_cache();
+        self.apply_filter();
+        self.message = Some(format!("{} cached download(s)", self.yt_tracks.len()));
+    }
+
+    /// Row the highlight marker should sit on, if the loaded track is in the
+    /// currently visible list.
+    pub fn highlight_index(&self) -> Option<usize> {
+        let (src, idx) = self.current?;
+        if src != self.source {
+            return None;
+        }
+        self.visible.iter().position(|&i| i == idx)
+    }
+
+    // -- library / selection ------------------------------------------------
+
+    /// Rows currently shown (after search filtering).
+    pub fn visible_tracks(&self) -> Vec<&Track> {
+        let list = self.active_list();
+        self.visible
+            .iter()
+            .filter_map(|&i| list.get(i))
+            .collect()
+    }
+
+    pub fn visible_len(&self) -> usize {
+        self.visible.len()
+    }
+
+    /// Track index (into the active list) behind visible row `row`.
+    pub fn track_index_at(&self, row: usize) -> Option<usize> {
+        self.visible.get(row).copied()
+    }
+
+    pub fn move_up(&mut self, n: usize) {
+        if self.visible.is_empty() {
+            return;
+        }
+        self.selected = self.selected.saturating_sub(n);
+    }
+
+    pub fn move_down(&mut self, n: usize) {
+        if self.visible.is_empty() {
+            return;
+        }
+        self.selected = (self.selected + n).min(self.visible.len() - 1);
+    }
+
+    pub fn move_top(&mut self) {
+        self.selected = 0;
+    }
+
+    pub fn move_bottom(&mut self) {
+        if !self.visible.is_empty() {
+            self.selected = self.visible.len() - 1;
+        }
+    }
+
+    /// Keep the highlight on the current track (after filter changes).
+    fn sync_selection_to_current(&mut self) {
+        if let Some((src, cur)) = self.current {
+            if src == self.source {
+                if let Some(row) = self.visible.iter().position(|&i| i == cur) {
+                    self.selected = row;
+                    return;
+                }
+            }
+        }
+        if self.selected >= self.visible.len() {
+            self.selected = self.visible.len().saturating_sub(1);
+        }
+    }
+
+    // -- search ---------------------------------------------------------------
+
+    pub fn set_search(&mut self, query: String) {
+        self.search = query;
+        self.apply_filter();
+    }
+
+    fn matches(track: &Track, q: &str) -> bool {
+        track.title.to_lowercase().contains(q)
+            || track.artist.to_lowercase().contains(q)
+            || track.album.to_lowercase().contains(q)
+            || track.detail.to_lowercase().contains(q)
+            || track.file_name().to_lowercase().contains(q)
+    }
+
+    fn apply_filter(&mut self) {
+        let q = self.search.to_lowercase();
+        // Copy the (usually short) query-driven projection without holding a
+        // borrow on the track vec while assigning `visible`.
+        let keep: Vec<bool> = {
+            let list = self.active_list();
+            if q.is_empty() {
+                vec![true; list.len()]
+            } else {
+                list.iter().map(|t| Self::matches(t, &q)).collect()
+            }
+        };
+        self.visible = keep
+            .into_iter()
+            .enumerate()
+            .filter(|(_, k)| *k)
+            .map(|(i, _)| i)
+            .collect();
+        self.sync_selection_to_current();
+        if self.selected >= self.visible.len() {
+            self.selected = self.visible.len().saturating_sub(1);
+        }
+    }
+
+    // -- playback ---------------------------------------------------------------
+
+    /// Play the highlighted row.
+    pub fn play_selected(&mut self) {
+        if let Some(idx) = self.track_index_at(self.selected) {
+            self.play_at(self.source, idx);
+        }
+    }
+
+    /// Play one index of the given source list, downloading first when the
+    /// YouTube audio is not cached yet.
+    pub fn play_at(&mut self, source: Source, idx: usize) {
+        let list = match source {
+            Source::Local => &self.tracks,
+            Source::YouTube => &self.yt_tracks,
+        };
+        let Some(track) = list.get(idx).cloned() else {
+            return;
+        };
+        if let TrackSource::YouTube { video_id } = &track.source {
+            if !ytmusic::is_cached(video_id) {
+                if !self.ensure_yt_client() {
+                    return;
+                }
+                let rx = self
+                    .yt_client
+                    .as_ref()
+                    .expect("client")
+                    .download(video_id.clone());
+                self.download = Some(rx);
+                self.pending = Some((source, track));
+                self.dl_status = Some("buffering…".to_string());
+                self.message = None;
+                return;
+            }
+        }
+        self.start_playback(source, idx, &track);
+    }
+
+    fn start_playback(&mut self, source: Source, idx: usize, track: &Track) {
+        self.current = Some((source, idx));
+        self.message = None;
+        self.dl_status = None;
+        self.pending = None;
+        self.player.play(track);
+    }
+
+    /// Advance to the next track per shuffle/repeat rules.
+    pub fn next(&mut self) {
+        let len = self.active_list().len();
+        if len == 0 {
+            return;
+        }
+        let cur_in_source = self.current.filter(|(s, _)| *s == self.source).map(|(_, i)| i);
+        if self.shuffle && len > 1 {
+            let mut rng = thread_rng();
+            let mut idx = cur_in_source.unwrap_or(0);
+            while Some(idx) == cur_in_source {
+                idx = *(0..len).collect::<Vec<_>>().choose(&mut rng).unwrap();
+            }
+            self.play_at(self.source, idx);
+            return;
+        }
+        let next = match cur_in_source {
+            Some(i) if i + 1 < len => Some(i + 1),
+            Some(_) => None, // at the end
+            None => Some(0),
+        };
+        match next {
+            Some(i) => self.play_at(self.source, i),
+            None => {
+                if self.repeat == RepeatMode::All {
+                    self.play_at(self.source, 0);
+                } else {
+                    self.player.stop();
+                    self.current = None;
+                }
+            }
+        }
+    }
+
+    /// Go back to the previous track (or restart when deep into one).
+    pub fn prev(&mut self) {
+        if self.position_secs() > 3.0 {
+            // Standard player behaviour: restart the track first.
+            self.player.seek_to(0.0);
+            return;
+        }
+        let cur_in_source = self.current.filter(|(s, _)| *s == self.source).map(|(_, i)| i);
+        match cur_in_source {
+            Some(i) if i > 0 => self.play_at(self.source, i - 1),
+            Some(_) => self.player.seek_to(0.0),
+            None => {}
+        }
+    }
+
+    /// Handle one backend event.
+    pub fn on_player_event(&mut self, event: PlayerEvent) {
+        match event {
+            PlayerEvent::Ended => match self.repeat {
+                RepeatMode::One => {
+                    if let Some((src, i)) = self.current {
+                        self.play_at(src, i);
+                    }
+                }
+                _ => self.next(),
+            },
+            PlayerEvent::Error(msg) => {
+                self.message = Some(msg);
+            }
+        }
+    }
+
+    /// Pump backend + YouTube events; call once per UI tick.
+    pub fn pump_events(&mut self) {
+        for event in self.player.poll_events() {
+            self.on_player_event(event);
+        }
+        self.pump_yt_search();
+        self.pump_download();
+    }
+
+    fn pump_yt_search(&mut self) {
+        let Some((query, rx)) = self.yt_search.take() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(SearchOutcome::Ok { songs }) => {
+                self.yt_searching = false;
+                self.yt_tracks = songs.iter().map(|s| s.to_track()).collect();
+                let n = self.yt_tracks.len();
+                if self.source == Source::YouTube {
+                    self.selected = 0;
+                    self.apply_filter();
+                }
+                self.message = Some(format!("{n} result(s) for “{query}”"));
+            }
+            Ok(SearchOutcome::Err { message }) => {
+                self.yt_searching = false;
+                self.message = Some(message);
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                self.yt_search = Some((query, rx));
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.yt_searching = false;
+                self.message = Some("search failed: worker gone".to_string());
+            }
+        }
+    }
+
+    fn pump_download(&mut self) {
+        let Some(rx) = self.download.take() else {
+            return;
+        };
+        let mut done_path: Option<std::path::PathBuf> = None;
+        let mut failed: Option<String> = None;
+        for progress in rx.try_iter() {
+            match progress {
+                DownloadProgress::Started { total_bytes } => {
+                    self.dl_status = Some(match total_bytes {
+                        Some(t) => format!("buffering… ({:.1} MB)", t as f64 / 1e6),
+                        None => "buffering…".to_string(),
+                    });
+                }
+                DownloadProgress::Progress {
+                    downloaded_bytes,
+                    total_bytes,
+                } => {
+                    self.dl_status = Some(match total_bytes {
+                        Some(total) if total > 0 => {
+                            let pct =
+                                (ytmusic::progress_ratio(downloaded_bytes, total) * 100.0) as u64;
+                            format!("buffering… {pct}%")
+                        }
+                        _ => format!("buffering… {:.1} MB", downloaded_bytes as f64 / 1e6),
+                    });
+                }
+                DownloadProgress::Done { path } => {
+                    done_path = Some(path);
+                }
+                DownloadProgress::Failed { message } => {
+                    failed = Some(message);
+                }
+            }
+        }
+        if let Some(message) = failed {
+            self.download = None;
+            self.pending = None;
+            self.dl_status = None;
+            self.message = Some(message);
+        } else if let Some(path) = done_path {
+            self.download = None;
+            self.dl_status = None;
+            if let Some((src, track)) = self.pending.take() {
+                if track.path == path {
+                    // The list may have shifted; relocate by path.
+                    let idx = match src {
+                        Source::Local => self.tracks.iter().position(|t| t.path == path),
+                        Source::YouTube => self.yt_tracks.iter().position(|t| t.path == path),
+                    };
+                    match idx {
+                        Some(i) => self.start_playback(src, i, &track),
+                        None => {
+                            self.current = None;
+                            self.player.play(&track);
+                        }
+                    }
+                }
+            }
+        } else {
+            // Still in flight.
+            self.download = Some(rx);
+        }
+    }
+
+    pub fn current_track(&self) -> Option<&Track> {
+        let (src, idx) = self.current?;
+        match src {
+            Source::Local => self.tracks.get(idx),
+            Source::YouTube => self.yt_tracks.get(idx),
+        }
+    }
+
+    /// Track currently waiting for its download, if any.
+    pub fn pending_track(&self) -> Option<&Track> {
+        self.pending.as_ref().map(|(_, t)| t)
+    }
+
+    pub fn position_secs(&self) -> f64 {
+        self.player.position_secs()
+    }
+
+    pub fn duration_secs(&self) -> Option<f64> {
+        self.current_track().and_then(|t| t.duration_secs)
+    }
+
+    /// 0.0–1.0 progress ratio, when duration is known.
+    pub fn progress(&self) -> Option<f64> {
+        match self.duration_secs() {
+            Some(d) if d > 0.0 => Some((self.position_secs() / d).clamp(0.0, 1.0)),
+            _ => None,
+        }
+    }
+
+    pub fn is_playing(&self) -> bool {
+        self.current.is_some() && !self.player.paused()
+    }
+
+    /// True while waiting for a YouTube download before playback.
+    pub fn is_buffering(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// Rescan the local music directory, keeping the current track when possible.
+    pub fn rescan(&mut self, music_dir: &std::path::Path) {
+        let keep_path = self.current_track().map(|t| t.path.clone());
+        self.tracks = crate::library::scan_library(music_dir);
+        if self.source == Source::Local {
+            self.current = keep_path.and_then(|p| {
+                self.tracks
+                    .iter()
+                    .position(|t| t.path == p)
+                    .map(|i| (Source::Local, i))
+            });
+            self.apply_filter();
+            if self.current.is_none() {
+                self.player.stop();
+            }
+        }
+        let n = self.tracks.len();
+        self.message = Some(format!("library rescanned: {n} tracks"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::library::TrackSource;
+    use std::path::PathBuf;
+
+    fn test_track(name: &str, duration: Option<f64>) -> Track {
+        Track {
+            path: PathBuf::from(format!("/music/{name}")),
+            title: name.to_string(),
+            artist: "artist".to_string(),
+            album: String::new(),
+            duration_secs: duration,
+            source: TrackSource::Local,
+            detail: String::new(),
+        }
+    }
+
+    fn test_app() -> App {
+        let tracks = vec![
+            test_track("alpha", Some(120.0)),
+            test_track("beta", Some(200.0)),
+            test_track("gamma", None),
+        ];
+        App::new(tracks, "/music".to_string(), false, 0.8)
+    }
+
+    #[test]
+    fn filter_matches_title_artist_album_filename() {
+        let mut app = test_app();
+        app.set_search("BETA".to_string());
+        assert_eq!(app.visible_len(), 1);
+        assert_eq!(app.visible_tracks()[0].title, "beta");
+        app.set_search("artist".to_string());
+        assert_eq!(app.visible_len(), 3);
+        app.set_search(String::new());
+        assert_eq!(app.visible_len(), 3);
+    }
+
+    #[test]
+    fn next_stops_at_end_without_repeat() {
+        let mut app = test_app();
+        app.play_at(Source::Local, 2);
+        app.next();
+        assert!(!app.is_playing());
+        assert_eq!(app.highlight_index(), None);
+    }
+
+    #[test]
+    fn next_wraps_with_repeat_all() {
+        let mut app = test_app();
+        app.repeat = RepeatMode::All;
+        app.play_at(Source::Local, 2);
+        app.next();
+        assert_eq!(app.highlight_index(), Some(0));
+    }
+
+    #[test]
+    fn repeat_one_replays_on_ended() {
+        let mut app = test_app();
+        app.repeat = RepeatMode::One;
+        app.play_at(Source::Local, 1);
+        app.on_player_event(PlayerEvent::Ended);
+        assert_eq!(app.highlight_index(), Some(1));
+    }
+
+    #[test]
+    fn repeat_mode_cycles() {
+        assert_eq!(RepeatMode::Off.cycle(), RepeatMode::All);
+        assert_eq!(RepeatMode::All.cycle(), RepeatMode::One);
+        assert_eq!(RepeatMode::One.cycle(), RepeatMode::Off);
+    }
+
+    #[test]
+    fn selection_clamps_on_movement() {
+        let mut app = test_app();
+        app.move_down(99);
+        assert_eq!(app.selected, 2);
+        app.move_up(99);
+        assert_eq!(app.selected, 0);
+    }
+
+    #[test]
+    fn source_switch_resets_selection_and_filter() {
+        let mut app = test_app();
+        app.set_search("alpha".to_string());
+        assert_eq!(app.visible_len(), 1);
+        app.set_source(Source::YouTube);
+        assert_eq!(app.source, Source::YouTube);
+        assert_eq!(app.selected, 0);
+        // Back to local restores the full list.
+        app.set_source(Source::Local);
+        assert_eq!(app.visible_len(), 3);
+    }
+
+    #[test]
+    fn search_outcome_fills_youtube_tracks_offline() {
+        // No network: inject the outcome channel directly.
+        let mut app = test_app();
+        let (tx, rx) = mpsc::channel();
+        app.yt_search = Some(("test".to_string(), rx));
+        app.yt_searching = true;
+        let songs = vec![crate::ytmusic::YtSong {
+            video_id: "abc123".to_string(),
+            title: "Hey Jude".to_string(),
+            artist: "The Beatles".to_string(),
+            album: "1".to_string(),
+            duration: "7:11".to_string(),
+            plays: "1B plays".to_string(),
+        }];
+        tx.send(SearchOutcome::Ok { songs }).unwrap();
+        app.set_source(Source::YouTube);
+        app.pump_events();
+        assert!(!app.yt_searching);
+        assert_eq!(app.yt_tracks.len(), 1);
+        assert_eq!(app.yt_tracks[0].title, "Hey Jude");
+        assert_eq!(app.yt_tracks[0].duration_secs, Some(431.0));
+        assert_eq!(
+            app.yt_tracks[0].source,
+            TrackSource::YouTube {
+                video_id: "abc123".to_string()
+            }
+        );
+    }
+}

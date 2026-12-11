@@ -1,0 +1,32 @@
+[package]
+name = "bitchord"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+description = "BitChord CLI — a terminal music player built with Ratatui and Symphonia"
+license = "AGPL-3.0-or-later"
+repository = "https://github.com/itsmeadarsh2008/bitchord-cli"
+keywords = ["tui", "music", "player", "ratatui", "symphonia"]
+categories = ["command-line-utilities", "multimedia"]
+
+[[bin]]
+name = "bitchord"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+crossterm = "0.28"
+cpal = "0.15"
+ratatui = "0.29"
+symphonia = { version = "0.5", features = ["aac", "mp3", "alac", "isomp4", "aiff"] }
+walkdir = "2"
+rand = "0.8"
+ytmapi-rs = { version = "0.4", features = ["reqwest", "rustls"] }
+rusty_ytdl = "0.7"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = true
