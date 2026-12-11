@@ -63,6 +63,7 @@ struct Cli {
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
+    let explicit_path = cli.path.is_some();
     let music_path = match cli.path {
         Some(p) => p,
         None => {
@@ -90,6 +91,11 @@ fn main() -> anyhow::Result<()> {
     }
 
     let mut app = App::new(tracks, music_dir.clone(), cli.shuffle, cli.volume);
+    // No explicit path: land on YouTube Music (cached downloads), the
+    // same place a fresh BitChord install opens.
+    if !explicit_path {
+        app.set_source(Source::YouTube);
+    }
     app.repeat = match cli.repeat.as_str() {
         "all" => RepeatMode::All,
         "one" => RepeatMode::One,
