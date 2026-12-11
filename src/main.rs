@@ -52,7 +52,7 @@ struct Cli {
     shuffle: bool,
 
     /// Initial volume (0.0–1.5, values above 1.0 amplify).
-    #[arg(long, default_value_t = 0.8)]
+    #[arg(long, default_value_t = 1.0)]
     volume: f32,
 
     /// Repeat behaviour: off, all, or one.

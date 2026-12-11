@@ -27,9 +27,10 @@ use symphonia::core::probe::Hint;
 use symphonia::core::units::Time;
 
 use crate::library::Track;
+use crate::mpv::{MpvCmd, MpvEvent, MpvHandle};
 
 /// Default volume (0.0–1.0 scale; values above 1.0 amplify).
-pub const DEFAULT_VOLUME: f32 = 0.8;
+pub const DEFAULT_VOLUME: f32 = 1.0;
 /// Seconds of decoded audio buffered ahead of the output.
 const BUFFER_AHEAD_SECS: usize = 6;
 
