@@ -116,6 +116,8 @@ fn run_tui(app: &mut App, music_path: &PathBuf) -> anyhow::Result<()> {
     execute!(stdout, EnterAlternateScreen).context("cannot enter alternate screen")?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend).context("cannot init terminal")?;
+    // Query graphics support before the event loop reads stdin.
+    app.init_art_picker();
 
     let result = run_loop(&mut terminal, app, music_path);
 

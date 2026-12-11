@@ -6,11 +6,14 @@
 //! errors) into state changes. YouTube search and downloads run on
 //! background threads; their results arrive over channels pumped each tick.
 
+use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::Instant;
 
 use rand::seq::SliceRandom;
 use rand::thread_rng;
+use ratatui_image::picker::{Picker, ProtocolType};
+use ratatui_image::protocol::StatefulProtocol;
 
 use crate::addons::{self, Addon, AddonSearchOutcome};
 use crate::library::{Track, TrackSource};
@@ -109,6 +112,41 @@ pub struct App {
     pending: Option<(Source, Track)>,
     /// Latest download status line ("buffering… 45%").
     pub dl_status: Option<String>,
+    /// Terminal graphics picker for album art (Kitty/Sixel/iTerm2/
+    /// half-blocks). Queried once at startup via [`App::init_art_picker`];
+    /// `None` (tests, no tty) falls back to hand-rendered half-blocks.
+    pub picker: Option<Picker>,
+    /// Live image protocol for the current track, keyed by
+    /// (track path, area width, area height).
+    pub art_protocol: Option<(ArtKey, StatefulProtocol)>,
+    /// Hand-encoded Sixel image (used when the picker selects Sixel):
+    /// our own crop+encode avoids ratatui-image's cursor-drifting clear.
+    pub art_sixel: Option<(ArtKey, Option<crate::art::SixelImage>)>,
+    /// Desired art key seen at a new size, with when it first appeared:
+    /// rebuilds wait for the size to settle (150 ms) during resizes.
+    pub art_pending: Option<(ArtKey, std::time::Instant)>,
+    /// Set during draw when a stale Kitty image must be deleted; the
+    /// terminal loop flushes the delete sequence after the frame.
+    pub kitty_clear_pending: bool,
+    /// In-flight metadata backfill for cached tracks lacking sidecars.
+    meta_fill: Option<mpsc::Receiver<Vec<(String, ytmusic::YtMeta)>>>,
+    meta_fill_started: bool,
+    /// Track behind the current download (for its sidecar metadata).
+    download_track: Option<Track>,
+}
+
+/// Identity of [`App::art_protocol`]: rebuild when track or area changes.
+pub type ArtKey = (PathBuf, u16, u16);
+
+/// Parse a `BITCHORD_ART_PROTOCOL` override value.
+fn parse_art_protocol(value: &str) -> Option<ProtocolType> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "kitty" => Some(ProtocolType::Kitty),
+        "sixel" => Some(ProtocolType::Sixel),
+        "iterm2" | "iterm" => Some(ProtocolType::Iterm2),
+        "halfblocks" | "halfblock" => Some(ProtocolType::Halfblocks),
+        _ => None,
+    }
 }
 
 impl App {
@@ -140,9 +178,43 @@ impl App {
             download_since: None,
             pending: None,
             dl_status: None,
+            picker: None,
+            art_protocol: None,
+            art_sixel: None,
+            art_pending: None,
+            kitty_clear_pending: false,
+            meta_fill: None,
+            meta_fill_started: false,
+            download_track: None,
         };
         app.apply_filter();
         app
+    }
+
+    /// Query the terminal for graphics support (Kitty/Sixel/iTerm2) and
+    /// cell size. Must run before any stdin event reads; failure simply
+    /// leaves the half-block fallback in charge.
+    pub fn init_art_picker(&mut self) {
+        let Some(mut picker) = Picker::from_query_stdio().ok() else {
+            return;
+        };
+        let forced = std::env::var("BITCHORD_ART_PROTOCOL")
+            .ok()
+            .and_then(|v| parse_art_protocol(&v));
+        let proto = forced.unwrap_or_else(|| {
+            // WezTerm: ratatui-image's Kitty protocol relies on unicode
+            // placeholders (U+10EEEE) that WezTerm has no glyph for, and
+            // its iTerm2 placement misbehaves in practice. WezTerm's
+            // native, reliable image protocol is Sixel — use that.
+            let is_wezterm = std::env::var_os("WEZTERM_EXECUTABLE").is_some_and(|v| !v.is_empty());
+            if is_wezterm {
+                ProtocolType::Sixel
+            } else {
+                picker.protocol_type()
+            }
+        });
+        picker.set_protocol_type(proto);
+        self.picker = Some(picker);
     }
 
     // -- sources ----------------------------------------------------------------
@@ -192,6 +264,7 @@ impl App {
         self.source = source;
         self.selected = 0;
         self.download = None;
+        self.download_track = None;
         self.download_since = None;
         self.pending = None;
         self.dl_status = None;
@@ -419,16 +492,48 @@ impl App {
             return;
         };
         match &track.source {
-            TrackSource::YouTube { video_id } if !ytmusic::is_cached(video_id) => {
-                if !self.ensure_yt_client() {
+            TrackSource::YouTube { video_id } => {
+                // Stream instantly through mpv; fill the cache behind it
+                // for offline replay. Without mpv, fall back to
+                // download-then-play (or straight playback when cached).
+                let url = format!("https://www.youtube.com/watch?v={video_id}");
+                if self.player.play_stream(&track, &url) {
+                    self.current = Some((source, idx));
+                    self.message = None;
+                    self.dl_status = None;
+                    self.pending = None;
+                    if !ytmusic::is_cached(video_id) && self.ensure_yt_client() {
+                        self.download_track = Some(track.clone());
+                        let rx = self
+                            .yt_client
+                            .as_ref()
+                            .expect("client")
+                            .download(video_id.clone());
+                        self.download = Some(rx);
+                        self.download_since = Some(Instant::now());
+                        self.dl_status = Some("caching in background…".to_string());
+                    }
                     return;
                 }
-                let rx = self
-                    .yt_client
-                    .as_ref()
-                    .expect("client")
-                    .download(video_id.clone());
-                self.begin_fetch(source, track, rx);
+                // No mpv: download-then-play (or straight playback if cached).
+                if ytmusic::is_cached(video_id) {
+                    self.start_playback(source, idx, &track);
+                } else {
+                    if !self.ensure_yt_client() {
+                        return;
+                    }
+                    let rx = self
+                        .yt_client
+                        .as_ref()
+                        .expect("client")
+                        .download(video_id.clone());
+                    self.begin_fetch(source, track, rx);
+                }
+                // Both paths above clear the footer; restore the notice
+                // unless client setup already reported its own error.
+                if self.message.is_none() {
+                    self.message = Some("mpv not found — downloading instead…".to_string());
+                }
             }
             TrackSource::Addon { addon, id } if !addons::is_cached(addon, id) => {
                 let Some(handle) = self.addons.iter().find(|a| &a.name == addon).cloned() else {
@@ -534,9 +639,68 @@ impl App {
         for event in self.player.poll_events() {
             self.on_player_event(event);
         }
+        if self.source == Source::YouTube {
+            self.maybe_fill_metadata();
+        }
+        self.pump_meta_fill();
         self.pump_yt_search();
         self.pump_addon_search();
         self.pump_download();
+    }
+
+    /// Backfill title/artist for cached YouTube tracks that only have a
+    /// video id to show. Runs once per session, in the background.
+    fn maybe_fill_metadata(&mut self) {
+        if self.meta_fill_started || self.meta_fill.is_some() {
+            return;
+        }
+        let ids = ytmusic::stale_ids(&self.yt_tracks);
+        self.meta_fill_started = true;
+        if ids.is_empty() {
+            return;
+        }
+        // Tests stay hermetic: no network threads from unit tests.
+        if cfg!(test) {
+            return;
+        }
+        if !self.ensure_yt_client() {
+            return;
+        }
+        let rx = self.yt_client.as_ref().expect("client").fill_metadata(ids);
+        self.meta_fill = Some(rx);
+    }
+
+    fn pump_meta_fill(&mut self) {
+        let Some(rx) = self.meta_fill.take() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(results) => {
+                for (id, meta) in results {
+                    for t in &mut self.yt_tracks {
+                        let mine = matches!(&t.source, TrackSource::YouTube { video_id } if *video_id == id);
+                        if mine {
+                            if !meta.title.is_empty() {
+                                t.title = meta.title.clone();
+                            }
+                            if !meta.artist.is_empty() {
+                                t.artist = meta.artist.clone();
+                            }
+                            if t.duration_secs.is_none() {
+                                t.duration_secs = meta.duration_secs;
+                            }
+                            if !meta.art_url.is_empty() {
+                                t.art_url = meta.art_url.clone();
+                            }
+                        }
+                    }
+                }
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                self.meta_fill = Some(rx);
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {}
+        }
     }
 
     fn pump_addon_search(&mut self) {
@@ -664,15 +828,37 @@ impl App {
         }
         if let Some(message) = failed {
             self.download = None;
+            self.download_track = None;
             self.download_since = None;
-            self.pending = None;
             self.dl_status = None;
-            self.message = Some(message);
+            // The footer clips long backend errors; keep the full text on
+            // disk so a pasted error can actually be diagnosed.
+            log_error(&message);
+            // A foreground fetch (pending) failing is fatal to the intent:
+            // report it loud. A background cache fill failing while mpv
+            // streams is just a note — playback continues.
+            if self.pending.take().is_some() {
+                self.message = Some(message);
+            } else {
+                self.message = Some(format!(
+                    "background cache failed (streaming continues): {message}"
+                ));
+            }
         } else if let Some(path) = done_path {
             self.download = None;
             self.download_since = None;
             self.dl_status = None;
+            // Persist display metadata beside the audio so the cached
+            // list shows titles instead of raw video ids after restart.
+            if let Some(t) = self.download_track.take() {
+                if let TrackSource::YouTube { video_id } = &t.source {
+                    ytmusic::write_meta(video_id, &t);
+                }
+            }
             if let Some((src, track)) = self.pending.take() {
+                if let TrackSource::YouTube { video_id } = &track.source {
+                    ytmusic::write_meta(video_id, &track);
+                }
                 if track.path == path {
                     // The list may have shifted; relocate by path.
                     let idx = match src {
@@ -770,6 +956,7 @@ mod tests {
             duration_secs: duration,
             source: TrackSource::Local,
             detail: String::new(),
+            art_url: String::new(),
         }
     }
 
@@ -838,6 +1025,20 @@ mod tests {
     }
 
     #[test]
+    fn art_protocol_override_parses() {
+        use ratatui_image::picker::ProtocolType;
+        assert_eq!(parse_art_protocol("kitty"), Some(ProtocolType::Kitty));
+        assert_eq!(parse_art_protocol(" SIXEL "), Some(ProtocolType::Sixel));
+        assert_eq!(parse_art_protocol("iterm2"), Some(ProtocolType::Iterm2));
+        assert_eq!(
+            parse_art_protocol("Halfblocks"),
+            Some(ProtocolType::Halfblocks)
+        );
+        assert_eq!(parse_art_protocol("bogus"), None);
+        assert_eq!(parse_art_protocol(""), None);
+    }
+
+    #[test]
     fn source_switch_resets_selection_and_filter() {
         let mut app = test_app();
         app.set_search("alpha".to_string());
@@ -871,6 +1072,7 @@ mod tests {
                 album: String::new(),
                 duration: "1:00".to_string(),
                 detail: "demo".to_string(),
+                art_url: String::new(),
             }],
         })
         .unwrap();
@@ -904,6 +1106,7 @@ mod tests {
             album: String::new(),
             duration: "1:00".to_string(),
             detail: String::new(),
+            art_url: String::new(),
         }
         .to_track("demo");
         // Pretend the file is cached: play_at goes straight to playback.
@@ -932,6 +1135,7 @@ mod tests {
             album: "1".to_string(),
             duration: "7:11".to_string(),
             plays: "1B plays".to_string(),
+            art_url: String::new(),
         }];
         tx.send(SearchOutcome::Ok { songs }).unwrap();
         app.set_source(Source::YouTube);
