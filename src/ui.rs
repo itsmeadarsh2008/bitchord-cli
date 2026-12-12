@@ -1,16 +1,20 @@
 //! Ratatui rendering: header, library list, side panel, player bar, footer.
 //!
 //! The frame is deliberately flat: one row for the header, the list taking
-//! everything else, a one-row player bar (icon, track, shining thin
-//! progress line, time), and one footer row. No bordered boxes stacked on
-//! boxes — section headings and type hierarchy (weight and brightness)
-//! carry the structure, and a single accent colour marks what is active,
-//! selected or playing.
+//! everything else, one footer row, and a three-row rounded player block
+//! at the very bottom (shiny title in its top border, thick progress
+//! line in the middle, time/state in its bottom border). No bordered
+//! boxes stacked on boxes in the main area — section headings and type
+//! hierarchy (weight and brightness) carry the structure, and a single
+//! accent colour marks what is active, selected or playing.
 
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{
+    Block, Borders, Clear, List, ListItem, ListState, Paragraph, Scrollbar, ScrollbarOrientation,
+    ScrollbarState, Wrap,
+};
 use ratatui::Frame;
 use ratatui_image::protocol::StatefulProtocolType;
 use ratatui_image::{Resize, StatefulImage};
@@ -50,6 +54,16 @@ const ICON_GEAR: &str = "\u{f013}";
 const ICON_LIST: &str = "\u{f03a}";
 const ICON_INFO: &str = "\u{f129}";
 const ICON_IMAGE: &str = "\u{f03e}";
+const ICON_STAR: &str = "\u{f005}";
+const ICON_USER: &str = "\u{f007}";
+/// Hi-Res badge glyph (nf-md-high_definition).
+const ICON_HD: &str = "\u{f07cf}";
+/// Lossless badge glyph (nf-md-standard_definition).
+const ICON_SD: &str = "\u{f07ef}";
+/// Lossless/lossy file badge glyph (Font Awesome file-audio-o).
+const ICON_FILE_AUDIO: &str = "\u{f1c7}";
+/// Hi-Res Lossless gold.
+const GOLD: Color = Color::Rgb(255, 180, 60);
 
 /// Top-level draw entry, called every tick.
 pub fn draw(frame: &mut Frame, app: &mut App) {
@@ -59,18 +73,20 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         .constraints([
             Constraint::Length(1), // header
             Constraint::Min(8),    // main
-            Constraint::Length(1), // player bar: shining thin line
             Constraint::Length(1), // footer / message
+            Constraint::Length(3), // player bar: rounded shining block
         ])
         .split(area);
 
     draw_header(frame, chunks[0], app);
     draw_main(frame, chunks[1], app);
-    draw_player_bar(frame, chunks[2], app);
-    draw_footer(frame, chunks[3], app);
+    draw_footer(frame, chunks[2], app);
+    draw_player_bar(frame, chunks[3], app);
 
     if app.mode == Mode::Help {
-        draw_help(frame, area);
+        draw_help(frame, area, app);
+    } else if app.mode == Mode::AudioInfo {
+        draw_audio_info(frame, area, app);
     }
 }
 
@@ -227,94 +243,518 @@ fn heading<'a>(icon: &str, label: &str, sub: &str) -> Line<'a> {
     Line::from(spans)
 }
 
+/// Column widths for the library table, derived from the list width
+/// and the widest visible detail/duration strings so the right-hand
+/// columns line up on every row.
+struct LibCols {
+    /// marker + star + index + the gap after the index.
+    prefix_w: usize,
+    star_w: usize,
+    idx_w: usize,
+    title_w: usize,
+    artist_w: Option<usize>,
+    album_w: Option<usize>,
+    /// Narrow mode: title and artist share one column ("title · artist").
+    combined: bool,
+    detail_w: usize,
+    time_w: usize,
+}
+
+fn lib_columns(width: u16, tracks: &[&crate::library::Track], app: &App) -> LibCols {
+    // The List reserves 2 cols for its highlight symbol ("▸ ").
+    let inner = (width as usize).saturating_sub(2);
+    let idx_w = format!("{}", tracks.len().max(1)).len();
+    let star_w = if tracks.iter().any(|t| app.is_favorite(t)) {
+        2
+    } else {
+        0
+    };
+    let time_w = tracks
+        .iter()
+        .map(|t| t.duration_label().chars().count())
+        .max()
+        .unwrap_or(5)
+        .clamp(5, 8);
+    let detail_w = tracks
+        .iter()
+        .map(|t| t.detail.chars().count())
+        .max()
+        .unwrap_or(0)
+        .min(28);
+    // marker(2) + star + idx + gap(1) + [gap(2)+detail] + gap(1)+time
+    let fixed = 2 + star_w + idx_w + 1 + usize::from(detail_w > 0) * (2 + detail_w) + 1 + time_w;
+    let rest = inner.saturating_sub(fixed);
+    let (title_w, artist_w, album_w, combined) = if rest >= 84 {
+        let avail = rest.saturating_sub(4); // two 2-space column gaps
+        let title = avail * 38 / 100;
+        let artist = avail * 32 / 100;
+        (title, Some(artist), Some(avail - title - artist), false)
+    } else if rest >= 44 {
+        let avail = rest.saturating_sub(2);
+        let title = (avail * 55 / 100).max(8);
+        (title, Some(avail - title), None, false)
+    } else {
+        (rest.max(1), None, None, true)
+    };
+    LibCols {
+        prefix_w: 2 + star_w + idx_w + 1,
+        star_w,
+        idx_w,
+        title_w,
+        artist_w,
+        album_w,
+        combined,
+        detail_w,
+        time_w,
+    }
+}
+
+/// One rendered line group of the library list: a group header or a
+/// track (the selected track spans two lines: row + expansion).
+enum LibRow {
+    Header(String, usize),
+    Track(usize),
+}
+
+fn on_bg(style: Style, bg: Option<Color>) -> Style {
+    match bg {
+        Some(c) => style.bg(c),
+        None => style,
+    }
+}
+
+/// Animated level bars for the playing row (▂▃▅▇▅▃…), 60 ms/frame
+/// so the bounce reads smoothly at high frame rates.
+fn eq_bar() -> &'static str {
+    const BARS: [&str; 6] = ["▂", "▃", "▅", "▇", "▅", "▃"];
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    BARS[(ms / 60) as usize % BARS.len()]
+}
+
+/// Second line under the selected row: the metadata the columns did
+/// not have room for (album, format, folder, detail).
+fn expansion_text(track: &crate::library::Track, cols: &LibCols) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if cols.album_w.is_none() && !track.album.trim().is_empty() {
+        parts.push(track.album.clone());
+    }
+    if cols.artist_w.is_none() && !cols.combined && !track.artist.trim().is_empty() {
+        parts.push(track.artist.clone());
+    }
+    if cols.detail_w == 0 && !track.detail.is_empty() {
+        parts.push(track.detail.clone());
+    }
+    if let Some(ext) = track.path.extension().and_then(|e| e.to_str()) {
+        if !ext.is_empty() {
+            parts.push(ext.to_ascii_uppercase());
+        }
+    }
+    if matches!(track.source, TrackSource::Local) {
+        if let Some(parent) = track
+            .path
+            .parent()
+            .and_then(|p| p.file_name())
+            .map(|s| s.to_string_lossy().into_owned())
+        {
+            if !parent.is_empty() {
+                parts.push(parent);
+            }
+        }
+    }
+    parts.join(" · ")
+}
+
 fn draw_library(frame: &mut Frame, area: Rect, app: &mut App) {
+    let show_cols = area.height >= 7;
+    let constraints: &[Constraint] = if show_cols {
+        &[
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(0),
+        ]
+    } else {
+        &[Constraint::Length(1), Constraint::Min(0)]
+    };
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Min(0)])
+        .constraints(constraints.to_vec())
         .split(area);
-    frame.render_widget(Paragraph::new(heading(ICON_LIST, "Library", "")), chunks[0]);
-    let body = chunks[1];
+    let (head_row, col_row, sep_row, body) = if show_cols {
+        (chunks[0], Some(chunks[1]), Some(chunks[2]), chunks[3])
+    } else {
+        (chunks[0], None, None, chunks[1])
+    };
 
-    if app.visible_len() == 0 {
-        let hint = match app.source {
-            Source::Local => "Put audio files in your music dir, then press R to rescan.",
-            Source::YouTube => "Press / and Enter to search YouTube Music.",
-            Source::Addon(_) => "Press / and Enter to search this addon.",
+    let tracks = app.visible_tracks();
+
+    // -- display plan: group headers + track rows ---------------------
+    // Built first so the scrollbar reservation (and therefore the list
+    // width the columns are measured against) is known up front.
+    let mut plan: Vec<LibRow> = Vec::new();
+    if app.group_mode == crate::app::GroupMode::Flat {
+        plan.extend((0..tracks.len()).map(LibRow::Track));
+    } else {
+        let mut order: Vec<usize> = (0..tracks.len()).collect();
+        order.sort_by_key(|&i| app.group_key(tracks[i]).to_lowercase());
+        let mut i = 0;
+        while i < order.len() {
+            let key = app.group_key(tracks[order[i]]);
+            let mut j = i + 1;
+            while j < order.len()
+                && app.group_key(tracks[order[j]]).to_lowercase() == key.to_lowercase()
+            {
+                j += 1;
+            }
+            plan.push(LibRow::Header(key, j - i));
+            plan.extend(order[i..j].iter().map(|&v| LibRow::Track(v)));
+            i = j;
+        }
+    }
+    let heights: Vec<usize> = plan
+        .iter()
+        .map(|r| match r {
+            LibRow::Header(_, _) => 1,
+            LibRow::Track(v) => {
+                if *v == app.selected {
+                    2
+                } else {
+                    1
+                }
+            }
+        })
+        .collect();
+    let total_lines: usize = heights.iter().sum();
+    let need_scroll = total_lines > body.height as usize;
+    let list_width = if need_scroll {
+        body.width.saturating_sub(1)
+    } else {
+        body.width
+    };
+    let cols = lib_columns(list_width, &tracks, app);
+    let item_w = (list_width as usize).saturating_sub(2); // highlight symbol
+
+    // -- heading: counts, active filters, sort/group state ----------
+    let (shown, total, secs, unknown) = app.visible_stats();
+    let mut time_label = format_secs(secs);
+    if unknown {
+        time_label.push('+');
+    }
+    let mut sub = format!("  {shown}/{total} tracks · {time_label}");
+    if app.fav_only {
+        sub.push_str(" · ★ favorites");
+    }
+    if !app.search.is_empty() {
+        sub.push_str(&format!(" · “{}”", app.search));
+    }
+    let head_spans = vec![
+        Span::styled(ICON_LIST.to_string(), Style::default().fg(ACCENT)),
+        Span::styled(" ", Style::default()),
+        Span::styled(
+            "Library".to_string(),
+            Style::default().fg(FG).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(sub, Style::default().fg(FAINT)),
+    ];
+    let sort_label = format!(
+        "sort {} {} (o) · group {} (v)",
+        app.sort_mode.label(),
+        if app.sort_desc { "↓" } else { "↑" },
+        app.group_mode.label()
+    );
+    let head = if area.width >= 80 {
+        with_right(head_spans, &sort_label, area.width)
+    } else {
+        Line::from(head_spans)
+    };
+    frame.render_widget(Paragraph::new(head), head_row);
+
+    // -- column headers ----------------------------------------------
+    if let (Some(col_row), Some(sep_row)) = (col_row, sep_row) {
+        let hstyle = Style::default().fg(FAINT).add_modifier(Modifier::BOLD);
+        // Lead with the List's 2-col highlight symbol + the 2-col
+        // marker (+ star column), so "#" sits over the row indices.
+        let mut spans: Vec<Span<'static>> = vec![Span::styled(
+            " ".repeat(2 + 2 + cols.star_w),
+            Style::default(),
+        )];
+        spans.push(Span::styled(format!("{:>w$}", "#", w = cols.idx_w), hstyle));
+        spans.push(Span::raw(" "));
+        if cols.combined {
+            spans.push(Span::styled(
+                truncate_end("TITLE · ARTIST", cols.title_w),
+                hstyle,
+            ));
+        } else {
+            spans.push(Span::styled(truncate_end("TITLE", cols.title_w), hstyle));
+            if let Some(aw) = cols.artist_w {
+                spans.push(Span::raw("  "));
+                spans.push(Span::styled(truncate_end("ARTIST", aw), hstyle));
+            }
+            if let Some(bw) = cols.album_w {
+                spans.push(Span::raw("  "));
+                spans.push(Span::styled(truncate_end("ALBUM", bw), hstyle));
+            }
+        }
+        if cols.detail_w > 0 {
+            spans.push(Span::raw("  "));
+            spans.push(Span::styled(
+                format!("{:>w$}", "DETAIL", w = cols.detail_w),
+                hstyle,
+            ));
+        }
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled(
+            format!("{:>w$}", "TIME", w = cols.time_w),
+            hstyle,
+        ));
+        frame.render_widget(Paragraph::new(Line::from(spans)), col_row);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "─".repeat(list_width as usize),
+                Style::default().fg(Color::Rgb(58, 58, 62)),
+            ))),
+            sep_row,
+        );
+    }
+
+    if shown == 0 {
+        let (icon, title, hint): (&str, &str, String) = if !app.search.is_empty() {
+            (
+                ICON_SEARCH,
+                "No tracks match your search.",
+                format!("“{}” — press Esc to clear the filter.", app.search),
+            )
+        } else if app.fav_only {
+            (
+                ICON_STAR,
+                "No favorites in this view yet.",
+                "Press l on a track to favorite it.".to_string(),
+            )
+        } else {
+            match app.source {
+                Source::Local => (
+                    ICON_MUSIC,
+                    "No tracks here.",
+                    "Put audio files in your music dir, then press R to rescan.".to_string(),
+                ),
+                Source::YouTube => (
+                    ICON_YOUTUBE,
+                    "Nothing cached yet.",
+                    "Press / and Enter to search YouTube Music.".to_string(),
+                ),
+                Source::Addon(_) => (
+                    ICON_PLUG,
+                    "No tracks yet.",
+                    "Press / and Enter to search this addon.".to_string(),
+                ),
+            }
         };
-        let msg = Paragraph::new(vec![
-            Line::from(Span::styled(
-                "No tracks match.",
-                Style::default().fg(FG).add_modifier(Modifier::BOLD),
-            )),
+        let lines = vec![
             Line::from(""),
-            Line::from(Span::styled(hint.to_string(), Style::default().fg(MUTED))),
-        ]);
-        frame.render_widget(msg, body);
+            Line::from(vec![
+                Span::styled(format!("  {icon} "), Style::default().fg(ACCENT)),
+                Span::styled(
+                    title.to_string(),
+                    Style::default().fg(FG).add_modifier(Modifier::BOLD),
+                ),
+            ]),
+            Line::from(""),
+            Line::from(Span::styled(
+                format!("    {hint}"),
+                Style::default().fg(MUTED),
+            )),
+        ];
+        drop(tracks);
+        app.lib_area = Some((body.x, body.y, list_width, body.height));
+        app.lib_rows = Vec::new();
+        app.lib_offset = 0;
+        frame.render_widget(Paragraph::new(lines), body);
         return;
     }
 
+    // -- rows ----------------------------------------------------------
     let current = app.highlight_index();
     let playing = app.is_playing();
-    let items: Vec<ListItem> = app
-        .visible_tracks()
-        .iter()
-        .enumerate()
-        .map(|(row, t)| {
-            let is_current = Some(row) == current;
-            let marker = if is_current {
-                if playing {
-                    format!("{ICON_PLAY} ")
-                } else {
-                    format!("{ICON_PAUSE} ")
-                }
-            } else {
-                "  ".to_string()
-            };
-            let marker_style = if is_current && playing {
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(FAINT)
-            };
-            let artist = if t.artist.is_empty() {
-                "Unknown artist"
-            } else {
-                &t.artist
-            };
-            let mut spans = vec![
-                Span::styled(marker.to_string(), marker_style),
-                Span::styled(
-                    t.title.clone(),
-                    if is_current {
-                        Style::default().fg(FG).add_modifier(Modifier::BOLD)
-                    } else {
-                        Style::default().fg(FG)
-                    },
-                ),
-                Span::styled(format!("  ·  {artist}"), Style::default().fg(MUTED)),
-            ];
-            if !t.detail.is_empty() {
-                spans.push(Span::styled(
-                    format!("  ·  {}", t.detail),
-                    Style::default().fg(FAINT),
-                ));
-            }
-            // Duration flush right, so the column scans as one edge.
-            // Long titles are end-truncated (detail, then artist, then
-            // title) so the duration always survives at the right edge.
-            let dur = t.duration_label();
-            let budget = (body.width as usize).saturating_sub(2 + dur.chars().count() + 2);
-            shrink_spans(&mut spans, budget, &[3, 2, 1]);
-            let used = Line::from(spans.clone()).width() + dur.chars().count();
-            let pad = (body.width as usize).saturating_sub(used + 2).max(2);
-            spans.push(Span::styled(
-                format!("{}{}", " ".repeat(pad), dur),
-                Style::default().fg(FAINT),
-            ));
-            ListItem::new(Line::from(spans))
-        })
-        .collect();
 
-    let list = List::new(items)
+    let mut items: Vec<ListItem> = Vec::with_capacity(plan.len());
+    let mut row_map: Vec<Option<usize>> = Vec::with_capacity(total_lines);
+    let mut selected_item: Option<usize> = None;
+    for (item_idx, row) in plan.iter().enumerate() {
+        match row {
+            LibRow::Header(key, count) => {
+                let icon = if app.group_mode == crate::app::GroupMode::Artist {
+                    ICON_USER
+                } else {
+                    ICON_MUSIC
+                };
+                let left = format!("{icon} {key}");
+                let right = if *count == 1 {
+                    "1 track".to_string()
+                } else {
+                    format!("{count} tracks")
+                };
+                let budget = item_w.saturating_sub(right.chars().count() + 2);
+                let text = truncate_end(&left, budget);
+                let used = text.chars().count();
+                let pad = item_w.saturating_sub(used + right.chars().count());
+                let line = Line::from(vec![
+                    Span::styled(
+                        text,
+                        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(" ".repeat(pad), Style::default()),
+                    Span::styled(right, Style::default().fg(FAINT)),
+                ]);
+                items.push(ListItem::new(line));
+                row_map.push(None);
+            }
+            LibRow::Track(vidx) => {
+                let t = tracks[*vidx];
+                let is_current = Some(*vidx) == current;
+                // Rows sit directly on the terminal background
+                // (transparent); only the selection highlight paints
+                // a fill, via the List's highlight style.
+                let bg: Option<Color> = None;
+                if *vidx == app.selected {
+                    selected_item = Some(item_idx);
+                }
+                let marker = if is_current {
+                    if playing {
+                        format!("{} ", eq_bar())
+                    } else {
+                        format!("{ICON_PAUSE} ")
+                    }
+                } else {
+                    "  ".to_string()
+                };
+                let marker_style = if is_current && playing {
+                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(FAINT)
+                };
+                let title_style = if is_current {
+                    Style::default().fg(FG).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(FG)
+                };
+                let artist = if t.artist.trim().is_empty() {
+                    "Unknown artist"
+                } else {
+                    t.artist.as_str()
+                };
+                let mut spans: Vec<Span<'static>> =
+                    vec![Span::styled(marker, on_bg(marker_style, bg))];
+                if cols.star_w > 0 {
+                    let (star, sstyle) = if app.is_favorite(t) {
+                        (format!("{ICON_STAR} "), Style::default().fg(GOLD))
+                    } else {
+                        ("  ".to_string(), Style::default())
+                    };
+                    spans.push(Span::styled(star, on_bg(sstyle, bg)));
+                }
+                spans.push(Span::styled(
+                    format!("{:>w$}", vidx + 1, w = cols.idx_w),
+                    on_bg(Style::default().fg(FAINT), bg),
+                ));
+                spans.push(Span::styled(" ".to_string(), on_bg(Style::default(), bg)));
+                if cols.combined {
+                    // Narrow: artist trails the title in the same column.
+                    let text = format!("{} · {artist}", t.title);
+                    spans.push(Span::styled(
+                        truncate_end(&text, cols.title_w),
+                        on_bg(title_style, bg),
+                    ));
+                } else {
+                    spans.push(Span::styled(
+                        truncate_end(&t.title, cols.title_w),
+                        on_bg(title_style, bg),
+                    ));
+                    if let Some(aw) = cols.artist_w {
+                        spans.push(Span::styled("  ".to_string(), on_bg(Style::default(), bg)));
+                        spans.push(Span::styled(
+                            truncate_end(artist, aw),
+                            on_bg(Style::default().fg(MUTED), bg),
+                        ));
+                    }
+                    if let Some(bw) = cols.album_w {
+                        spans.push(Span::styled("  ".to_string(), on_bg(Style::default(), bg)));
+                        let album = t.album.trim();
+                        spans.push(Span::styled(
+                            truncate_end(if album.is_empty() { "—" } else { album }, bw),
+                            on_bg(Style::default().fg(FAINT), bg),
+                        ));
+                    }
+                }
+                if cols.detail_w > 0 {
+                    spans.push(Span::styled("  ".to_string(), on_bg(Style::default(), bg)));
+                    let dstyle = if t.detail.contains("HI-RES") {
+                        Style::default().fg(GOLD)
+                    } else if t.detail.contains("LOSSLESS") {
+                        Style::default().fg(ACCENT)
+                    } else {
+                        Style::default().fg(FAINT)
+                    };
+                    let detail = truncate_end(&t.detail, cols.detail_w);
+                    let dpad = cols.detail_w.saturating_sub(detail.chars().count());
+                    if dpad > 0 {
+                        spans.push(Span::styled(" ".repeat(dpad), on_bg(Style::default(), bg)));
+                    }
+                    spans.push(Span::styled(detail, on_bg(dstyle, bg)));
+                }
+                spans.push(Span::styled(" ".to_string(), on_bg(Style::default(), bg)));
+                let dur = t.duration_label();
+                let tpad = cols.time_w.saturating_sub(dur.chars().count());
+                if tpad > 0 {
+                    spans.push(Span::styled(" ".repeat(tpad), on_bg(Style::default(), bg)));
+                }
+                let dur_style = if is_current {
+                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(FAINT)
+                };
+                spans.push(Span::styled(dur, on_bg(dur_style, bg)));
+                // Fill to the item width so the selection highlight
+                // background runs edge to edge.
+                let used = Line::from(spans.clone()).width();
+                if used < item_w {
+                    spans.push(Span::styled(
+                        " ".repeat(item_w - used),
+                        on_bg(Style::default(), bg),
+                    ));
+                }
+                let mut lines = vec![Line::from(spans)];
+                row_map.push(Some(*vidx));
+                if *vidx == app.selected {
+                    let extra = expansion_text(t, &cols);
+                    if !extra.is_empty() {
+                        let budget = item_w.saturating_sub(cols.prefix_w + 2);
+                        let text = truncate_end(&extra, budget);
+                        lines.push(Line::from(vec![
+                            Span::styled(" ".repeat(cols.prefix_w), on_bg(Style::default(), bg)),
+                            Span::styled("└ ", on_bg(Style::default().fg(ACCENT), bg)),
+                            Span::styled(text, on_bg(Style::default().fg(FAINT), bg)),
+                        ]));
+                        row_map.push(Some(*vidx));
+                    }
+                }
+                items.push(ListItem::new(lines));
+            }
+        }
+    }
+
+    drop(tracks);
+    app.lib_area = Some((body.x, body.y, list_width, body.height));
+    app.lib_rows = row_map;
+
+    let list = Rect {
+        width: list_width,
+        ..body
+    };
+    let widget = List::new(items)
         .highlight_style(
             Style::default()
                 .bg(SELECTED_BG)
@@ -322,10 +762,31 @@ fn draw_library(frame: &mut Frame, area: Rect, app: &mut App) {
                 .add_modifier(Modifier::BOLD),
         )
         .highlight_symbol("▸ ");
-
     let mut state = ListState::default();
-    state.select(Some(app.selected));
-    frame.render_stateful_widget(list, body, &mut state);
+    state.select(selected_item.or(Some(0)));
+    frame.render_stateful_widget(widget, list, &mut state);
+    let first_item = state.offset();
+    app.lib_offset = heights.iter().take(first_item).sum();
+
+    if need_scroll {
+        let bar_area = Rect {
+            x: body.x + body.width.saturating_sub(1),
+            y: body.y,
+            width: 1,
+            height: body.height,
+        };
+        let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+            .thumb_symbol("█")
+            .track_symbol(Some("│"))
+            .begin_symbol(None)
+            .end_symbol(None)
+            .thumb_style(Style::default().fg(ACCENT))
+            .track_style(Style::default().fg(Color::Rgb(58, 58, 62)));
+        let mut sb_state = ScrollbarState::new(total_lines)
+            .viewport_content_length(body.height as usize)
+            .position(app.lib_offset);
+        frame.render_stateful_widget(scrollbar, bar_area, &mut sb_state);
+    }
 }
 
 fn section_label(icon: &str, text: &str) -> Line<'static> {
@@ -423,7 +884,12 @@ fn draw_art(frame: &mut Frame, area: Rect, app: &mut App, track: &crate::library
         TrackSource::YouTube { video_id } => Some(video_id.as_str()),
         _ => None,
     };
-    let cached = crate::art::art_for(&track.path, video_id);
+    let art_url = if track.art_url.is_empty() {
+        None
+    } else {
+        Some(track.art_url.as_str())
+    };
+    let cached = crate::art::art_for(&track.path, video_id, art_url);
     let key = (track.path.clone(), area.width, area.height);
 
     // Kitty images float above the text layer, so drop the previous
@@ -595,6 +1061,25 @@ fn draw_side(frame: &mut Frame, area: Rect, app: &mut App) {
     let mut lines: Vec<Line> = Vec::new();
     match &current {
         Some(t) => {
+            // Quality badge directly under the art, above the title.
+            if let Some((tier, label)) = app.quality_badge() {
+                let (icon, color) = match tier {
+                    crate::app::QualityTier::HiResLossless => (ICON_HD, GOLD),
+                    crate::app::QualityTier::Lossless => (ICON_SD, ACCENT),
+                    crate::app::QualityTier::Lossy => (ICON_FILE_AUDIO, MUTED),
+                };
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        icon.to_string(),
+                        Style::default().fg(color).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::raw(" "),
+                    Span::styled(
+                        label,
+                        Style::default().fg(color).add_modifier(Modifier::BOLD),
+                    ),
+                ]));
+            }
             lines.push(Line::from(Span::styled(
                 t.title.clone(),
                 Style::default().fg(FG).add_modifier(Modifier::BOLD),
@@ -689,10 +1174,71 @@ fn draw_side(frame: &mut Frame, area: Rect, app: &mut App) {
     frame.render_widget(panel, text_rect);
 }
 
-fn draw_player_bar(frame: &mut Frame, area: Rect, app: &App) {
+/// Per-character shiny sweep for the player-bar title: a bright window
+/// travels along the text (agentic-assistant style), tinting nearby
+/// glyphs cyan and the rest grey. Static accent when not animating.
+/// Accent cyan as RGB (the named colour cannot be interpolated).
+const ACCENT_RGB: (u8, u8, u8) = (0, 200, 200);
+const WHITE_RGB: (u8, u8, u8) = (255, 255, 255);
+const GRAY_RGB: (u8, u8, u8) = (118, 118, 118);
+
+fn lerp_rgb(a: (u8, u8, u8), b: (u8, u8, u8), t: f64) -> Color {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |x: u8, y: u8| (x as f64 + (y as f64 - x as f64) * t).round() as u8;
+    Color::Rgb(mix(a.0, b.0), mix(a.1, b.1), mix(a.2, b.2))
+}
+
+/// Gaussian falloff of a shine centred at fractional `pos`:
+/// 1.0 at the centre, fading to ~0 a few units away. Fractional
+/// positions (advanced every frame) are what make the sweep look
+/// smooth at 120 fps instead of stepping cell to cell.
+fn shine_glow(at: f64, pos: f64, sigma: f64) -> f64 {
+    let d = at - pos;
+    (-(d * d) / (2.0 * sigma * sigma)).exp()
+}
+
+fn now_ms() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as f64)
+        .unwrap_or(0.0)
+}
+
+fn shiny_spans(text: &str, animate: bool) -> Vec<Span<'static>> {
+    let chars: Vec<char> = text.chars().collect();
+    if !animate {
+        return vec![Span::styled(
+            text.to_string(),
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        )];
+    }
+    // One char-length every ~11 ms: at 120 fps the highlight glides
+    // ~1 cell per frame with a soft grey → cyan → white gradient.
+    let pos = (now_ms() / 11.0) % (chars.len() as f64 + 24.0);
+    chars
+        .iter()
+        .enumerate()
+        .map(|(i, ch)| {
+            let g = shine_glow(i as f64, pos, 2.4);
+            let color = if g < 0.5 {
+                lerp_rgb(GRAY_RGB, ACCENT_RGB, g * 2.0)
+            } else {
+                lerp_rgb(ACCENT_RGB, WHITE_RGB, (g - 0.5) * 2.0)
+            };
+            Span::styled(
+                ch.to_string(),
+                Style::default().fg(color).add_modifier(Modifier::BOLD),
+            )
+        })
+        .collect()
+}
+
+fn draw_player_bar(frame: &mut Frame, area: Rect, app: &mut App) {
     if area.height == 0 || area.width == 0 {
         return;
     }
+    // Mouse-seek geometry (set for the standard 3-row bar below).
+    app.bar_track = None;
     #[derive(PartialEq, Clone, Copy)]
     enum Mode {
         Playing,
@@ -701,60 +1247,83 @@ fn draw_player_bar(frame: &mut Frame, area: Rect, app: &App) {
         Idle,
     }
 
-    // No track name here by design: the list and the side panel already
-    // say what is playing. The bar is status icon, progress, state.
-    let (glyph, glyph_style, ratio, mode): (String, Style, Option<f64>, Mode) =
-        if app.is_buffering() {
-            (
-                format!("{ICON_MUSIC} "),
-                Style::default().fg(ACCENT),
-                None,
-                Mode::Buffering,
-            )
-        } else if let Some(t) = app.current_track() {
-            let paused = app.player.paused();
-            let glyph = if paused {
+    let (title, artist, glyph, glyph_style, ratio, mode): (
+        String,
+        String,
+        String,
+        Style,
+        Option<f64>,
+        Mode,
+    ) = if app.is_buffering() {
+        let t = app.pending_track().expect("pending while buffering");
+        (
+            t.title.clone(),
+            t.artist.clone(),
+            format!("{ICON_MUSIC} "),
+            Style::default().fg(ACCENT),
+            None,
+            Mode::Buffering,
+        )
+    } else if let Some(t) = app.current_track() {
+        let paused = app.player.paused();
+        (
+            t.title.clone(),
+            t.artist.clone(),
+            if paused {
                 format!("{ICON_PAUSE} ")
             } else {
                 format!("{ICON_PLAY} ")
-            };
-            let glyph_style = if paused {
+            },
+            if paused {
                 Style::default().fg(FAINT)
             } else {
                 Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
-            };
-            let _ = t;
-            (
-                glyph,
-                glyph_style,
-                Some(app.progress().unwrap_or(0.0).clamp(0.0, 1.0)),
-                if paused { Mode::Paused } else { Mode::Playing },
-            )
-        } else {
-            (
-                format!("{ICON_MUSIC} "),
-                Style::default().fg(FAINT),
-                Some(0.0),
-                Mode::Idle,
-            )
-        };
+            },
+            Some(app.progress().unwrap_or(0.0).clamp(0.0, 1.0)),
+            if paused { Mode::Paused } else { Mode::Playing },
+        )
+    } else {
+        (
+            "Nothing playing".to_string(),
+            String::new(),
+            String::new(),
+            Style::default().fg(FAINT),
+            Some(0.0),
+            Mode::Idle,
+        )
+    };
 
-    // Right-hand cluster: state icons and volume appear only when the
-    // terminal is wide enough to spare the cells; time always last.
     let width = area.width as usize;
-    let mut segments: Vec<(String, Style)> = Vec::new();
+    let animate = matches!(mode, Mode::Playing | Mode::Buffering);
+
+    // Bottom-row segments: state icons on the wide end, volume, time
+    // last. Buffering shows its status text instead of the time.
+    let mut left_segs: Vec<(String, Style)> = Vec::new();
+    let mut right_segs: Vec<(String, Style)> = Vec::new();
     match mode {
         Mode::Buffering => {
             let status = app
                 .dl_status
                 .clone()
                 .unwrap_or_else(|| "buffering…".to_string());
-            segments.push((status, Style::default().fg(WARN)));
+            left_segs.push((status, Style::default().fg(WARN)));
         }
         _ => {
+            let time = if mode == Mode::Idle {
+                "0:00 / --:--".to_string()
+            } else {
+                format!(
+                    "{} / {}",
+                    format_secs(app.position_secs()),
+                    app.current_track()
+                        .map(|t| t.duration_label())
+                        .unwrap_or_else(|| "--:--".to_string())
+                )
+            };
+            left_segs.push((time, Style::default().fg(MUTED)));
             if width >= 56 {
                 if app.shuffle {
-                    segments.push((ICON_SHUFFLE.to_string(), Style::default().fg(ACCENT)));
+                    left_segs.push((ICON_SHUFFLE.to_string(), Style::default().fg(ACCENT)));
                 }
                 if app.repeat != crate::app::RepeatMode::Off {
                     let label = if app.repeat == crate::app::RepeatMode::One {
@@ -762,7 +1331,7 @@ fn draw_player_bar(frame: &mut Frame, area: Rect, app: &App) {
                     } else {
                         ICON_REPEAT.to_string()
                     };
-                    segments.push((label, Style::default().fg(ACCENT)));
+                    left_segs.push((label, Style::default().fg(ACCENT)));
                 }
             }
             if width >= 72 && mode != Mode::Idle {
@@ -772,92 +1341,171 @@ fn draw_player_bar(frame: &mut Frame, area: Rect, app: &App) {
                 } else {
                     ICON_VOLUME_OFF
                 };
-                segments.push((format!("{icon} {pct}%"), Style::default().fg(MUTED)));
+                right_segs.push((format!("{icon} {pct}%"), Style::default().fg(MUTED)));
             }
-            let time = match mode {
-                Mode::Idle => "0:00 / --:--".to_string(),
-                _ => format!(
-                    "{} / {}",
-                    format_secs(app.position_secs()),
-                    app.current_track()
-                        .map(|t| t.duration_label())
-                        .unwrap_or_else(|| "--:--".to_string())
-                ),
-            };
-            segments.push((time, Style::default().fg(MUTED)));
         }
     }
-    let right_w: usize = segments
-        .iter()
-        .map(|(s, _)| s.chars().count())
-        .sum::<usize>()
-        + segments.len().saturating_sub(1);
-    let icon_w = glyph.chars().count();
-    // One separator space between bar and right cluster; the glyph
-    // already carries its trailing space. Total fills the width exactly.
-    let bar_cells = width.saturating_sub(icon_w + right_w + 1);
-
-    // The shine: a bright window sweeping the bar while playing (or
-    // indeterminate while buffering). Paused keeps a bright playhead.
-    let filled = ratio
-        .map(|r| (r * bar_cells as f64).round() as usize)
-        .unwrap_or(0);
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as usize)
-        .unwrap_or(0);
-    let sweep = (now_ms / 30) % (bar_cells + 16);
-    let shine_at = |i: usize| -> bool {
-        match mode {
-            Mode::Playing | Mode::Buffering => i + 8 >= sweep && i < sweep,
-            Mode::Paused => filled > 0 && i == filled - 1,
-            Mode::Idle => false,
-        }
+    let segs_w = |segs: &[(String, Style)]| -> usize {
+        segs.iter().map(|(s, _)| s.chars().count()).sum::<usize>() + segs.len().saturating_sub(1)
     };
-    let cell = |i: usize| -> (char, Style) {
-        if shine_at(i) {
-            (
-                '━',
-                Style::default()
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD),
-            )
-        } else if i < filled {
-            ('━', Style::default().fg(ACCENT))
-        } else {
-            ('─', Style::default().fg(FAINT))
-        }
-    };
-
-    let mut spans: Vec<Span<'static>> = vec![Span::styled(glyph, glyph_style)];
-    if bar_cells > 0 {
-        // Group runs of equal style into single spans.
-        let mut run = String::new();
-        let mut run_style: Option<Style> = None;
-        for i in 0..bar_cells {
-            let (ch, style) = cell(i);
-            if run_style == Some(style) {
-                run.push(ch);
-            } else {
-                if !run.is_empty() {
-                    spans.push(Span::styled(std::mem::take(&mut run), run_style.unwrap()));
-                }
-                run.push(ch);
-                run_style = Some(style);
+    let join_segs = |segs: &[(String, Style)]| -> Vec<Span<'static>> {
+        let mut out = Vec::new();
+        for (i, (text, style)) in segs.iter().enumerate() {
+            if i > 0 {
+                out.push(Span::raw(" "));
             }
+            out.push(Span::styled(text.clone(), *style));
         }
-        if !run.is_empty() {
-            spans.push(Span::styled(run, run_style.unwrap()));
+        out
+    };
+
+    // Progress cells for a given inner width, with a smooth shine
+    // sweep: a fractional-position gaussian glow (accent → white)
+    // gliding along the track, recomputed every frame.
+    let bar_cells = |cells: usize| -> Vec<Span<'static>> {
+        let filled_f = ratio.map(|r| r * cells as f64).unwrap_or(0.0);
+        let filled = filled_f.round() as usize;
+        let pos = (now_ms() / 26.0) % (cells as f64 + 20.0);
+        let mut spans = Vec::with_capacity(cells);
+        for i in 0..cells {
+            let is_filled = (i as f64) < filled_f;
+            let (ch, style) = match mode {
+                Mode::Paused if filled > 0 && i == filled - 1 => (
+                    '━',
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Mode::Playing | Mode::Buffering => {
+                    let g = shine_glow(i as f64 + 0.5, pos, 3.2);
+                    if g > 0.04 {
+                        (
+                            '━',
+                            Style::default().fg(lerp_rgb(ACCENT_RGB, WHITE_RGB, g.powf(1.4))),
+                        )
+                    } else if is_filled {
+                        (
+                            '━',
+                            Style::default().fg(Color::Rgb(
+                                ACCENT_RGB.0,
+                                ACCENT_RGB.1,
+                                ACCENT_RGB.2,
+                            )),
+                        )
+                    } else {
+                        ('─', Style::default().fg(FAINT))
+                    }
+                }
+                _ if is_filled => ('━', Style::default().fg(ACCENT)),
+                _ => ('─', Style::default().fg(FAINT)),
+            };
+            spans.push(Span::styled(ch.to_string(), style));
+        }
+        spans
+    };
+
+    // Truncated (title, artist) pair fitting `budget` cells: artist
+    // shrinks first, then the title, both end-truncated with `…`.
+    let fit_title = |budget: usize| -> (String, String) {
+        let artist_span = if artist.is_empty() {
+            Span::raw("")
+        } else {
+            Span::styled(format!(" — {artist}"), Style::default().fg(MUTED))
+        };
+        let mut pair = vec![Span::styled(title.clone(), Style::default()), artist_span];
+        shrink_spans(&mut pair, budget, &[1, 0]);
+        (pair[0].content.to_string(), pair[1].content.to_string())
+    };
+
+    let border = Style::default().fg(FAINT);
+    let row = |y: u16| Rect {
+        y,
+        height: 1,
+        ..area
+    };
+
+    if area.height == 1 {
+        // Squeezed: single line — icon, shiny title, time flush right.
+        let time_w = segs_w(&left_segs)
+            + segs_w(&right_segs)
+            + usize::from(!left_segs.is_empty() && !right_segs.is_empty());
+        let budget = width.saturating_sub(glyph.chars().count() + time_w + 2);
+        let (t, a) = fit_title(budget);
+        let mut spans = vec![Span::styled(glyph, glyph_style)];
+        spans.extend(shiny_spans(&t, animate));
+        if !a.is_empty() {
+            spans.push(Span::styled(a, Style::default().fg(MUTED)));
         }
         spans.push(Span::raw(" "));
-    }
-    for (i, (text, style)) in segments.into_iter().enumerate() {
-        if i > 0 {
+        spans.extend(join_segs(&left_segs));
+        if !right_segs.is_empty() {
             spans.push(Span::raw(" "));
+            spans.extend(join_segs(&right_segs));
         }
-        spans.push(Span::styled(text, style));
+        frame.render_widget(Paragraph::new(Line::from(spans)), area);
+        return;
     }
-    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+
+    // Top border: ╭─ {icon} {shiny title}{artist} ─────╮
+    let prefix = 3usize; // "╭─ "
+    let icon_w = glyph.chars().count();
+    let (t, a) = fit_title(width.saturating_sub(prefix + icon_w + 2));
+    let mut top: Vec<Span<'static>> = vec![
+        Span::styled("╭─ ".to_string(), border),
+        Span::styled(glyph.clone(), glyph_style),
+    ];
+    top.extend(shiny_spans(&t, animate));
+    if !a.is_empty() {
+        top.push(Span::styled(a.clone(), Style::default().fg(MUTED)));
+    }
+    let used = prefix + icon_w + t.chars().count() + a.chars().count();
+    let fill = width.saturating_sub(used + 1).max(1);
+    top.push(Span::styled("─".repeat(fill), border));
+    top.push(Span::styled("╮".to_string(), border));
+    frame.render_widget(Paragraph::new(Line::from(top)), row(area.y));
+
+    if area.height == 2 {
+        // Bottom row doubles as the progress track: ╰━━━…━━ time ╯
+        let seg_w = segs_w(&left_segs)
+            + segs_w(&right_segs)
+            + usize::from(!left_segs.is_empty() && !right_segs.is_empty());
+        let cells = width.saturating_sub(2 + seg_w + 1);
+        let mut spans = vec![Span::styled("╰".to_string(), border)];
+        spans.extend(bar_cells(cells));
+        if seg_w > 0 {
+            spans.push(Span::raw(" "));
+            spans.extend(join_segs(&left_segs));
+            if !right_segs.is_empty() {
+                spans.push(Span::raw(" "));
+                spans.extend(join_segs(&right_segs));
+            }
+        }
+        spans.push(Span::styled("╯".to_string(), border));
+        frame.render_widget(Paragraph::new(Line::from(spans)), row(area.y + 1));
+        return;
+    }
+
+    // Middle: │ progress │ — also the mouse-seek track (click/drag).
+    app.bar_track = Some((area.y + 1, area.x + 1, area.width.saturating_sub(2)));
+    let mut mid = vec![Span::styled("│".to_string(), border)];
+    mid.extend(bar_cells(width.saturating_sub(2)));
+    mid.push(Span::styled("│".to_string(), border));
+    frame.render_widget(Paragraph::new(Line::from(mid)), row(area.y + 1));
+
+    // Bottom border: ╰─ {time/state} ──── {volume} ─╯
+    let left_w = segs_w(&left_segs);
+    let right_w = segs_w(&right_segs);
+    let fill =
+        width.saturating_sub(3 + left_w + right_w + usize::from(left_w > 0 && right_w > 0) + 2);
+    let mut bottom: Vec<Span<'static>> = vec![Span::styled("╰─ ".to_string(), border)];
+    bottom.extend(join_segs(&left_segs));
+    if left_w > 0 && right_w > 0 {
+        bottom.push(Span::raw(" "));
+    }
+    bottom.push(Span::styled("─".repeat(fill.max(1)), border));
+    bottom.extend(join_segs(&right_segs));
+    bottom.push(Span::styled("─╯".to_string(), border));
+    frame.render_widget(Paragraph::new(Line::from(bottom)), row(area.y + 2));
 }
 fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
     if let Some(msg) = &app.message {
@@ -889,7 +1537,9 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
             icon(ICON_VOLUME),
             hint(" -/= · "),
             icon(ICON_SEARCH),
-            hint(" / search · ? help · q quit"),
+            hint(" / search · o sort · v group · l ★ fav · t now · "),
+            icon(ICON_INFO),
+            hint(" b audio · ? help · q quit"),
         ]);
         frame.render_widget(Paragraph::new(line), area);
     }
@@ -914,13 +1564,56 @@ fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
         .split(vertical[1])[1]
 }
 
-fn draw_help(frame: &mut Frame, area: Rect) {
-    let popup = centered_rect(60, 70, area);
+/// Full audio-pipeline readout (`b`): decoder, source format,
+/// processing, output and bit-perfect status for the current track.
+fn draw_audio_info(frame: &mut Frame, area: Rect, app: &App) {
+    let popup = centered_rect(70, 75, area);
+    frame.render_widget(Clear, popup);
+    let mut lines: Vec<Line> = app
+        .audio_info()
+        .into_iter()
+        .map(|(k, v)| {
+            Line::from(vec![
+                Span::styled(
+                    format!("{k:<12}"),
+                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(v, Style::default().fg(MUTED)),
+            ])
+        })
+        .collect();
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "BITCHORD_BIT_PERFECT=1 → exclusive output (auto-fallback on failure)",
+        Style::default().fg(FAINT),
+    )));
+    // Transparent background: the terminal's own background shows
+    // through the popup (the Clear above only erases what's behind).
+    let popup_widget = Paragraph::new(lines).wrap(Wrap { trim: true }).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .title(" Audio pipeline (Esc closes) ")
+            .border_style(Style::default().fg(FAINT)),
+    );
+    frame.render_widget(popup_widget, popup);
+}
+
+fn draw_help(frame: &mut Frame, area: Rect, app: &App) {
+    let popup = centered_rect(65, 85, area);
     frame.render_widget(Clear, popup);
     let rows = vec![
         ("1–9", "switch source (local / YouTube / addons)"),
         ("j/k or ↑/↓", "move selection"),
-        ("g / G", "jump to top / bottom"),
+        ("g / G · Home/End", "jump to top / bottom"),
+        ("PgUp / PgDn", "jump 10 rows"),
+        ("o / O", "cycle library sort / reverse it"),
+        ("v", "group rows: flat → artist → album"),
+        ("l / L", "favorite track / show favorites only"),
+        ("t", "jump to the playing track"),
+        (
+            "mouse",
+            "click select · double-click play · wheel scroll · drag player bar to seek",
+        ),
         ("Enter", "play selected track"),
         ("Space", "pause / resume"),
         ("n / p", "next / previous track"),
@@ -929,11 +1622,12 @@ fn draw_help(frame: &mut Frame, area: Rect) {
         ("s", "toggle shuffle"),
         ("r", "cycle repeat off → all → one"),
         ("/", "search (on YouTube: Enter searches online)"),
+        ("b", "audio pipeline info"),
         ("R", "rescan library / reload downloads"),
         ("?", "toggle this help"),
         ("q", "quit"),
     ];
-    let lines: Vec<Line> = rows
+    let mut lines: Vec<Line> = rows
         .into_iter()
         .map(|(k, v)| {
             Line::from(vec![
@@ -945,14 +1639,29 @@ fn draw_help(frame: &mut Frame, area: Rect) {
             ])
         })
         .collect();
-    let help = Paragraph::new(lines)
-        .style(Style::default().bg(Color::Black))
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(" Keys ")
-                .border_style(Style::default().fg(FAINT)),
-        );
+    // Live audio pipeline under the keys.
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "Audio pipeline",
+        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+    )));
+    for line in app.audio_pipeline() {
+        let (key, rest) = line.split_once("  ").unwrap_or((&line, ""));
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("{key:<12}"),
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(rest.to_string(), Style::default().fg(MUTED)),
+        ]));
+    }
+    // Transparent background (see draw_audio_info).
+    let help = Paragraph::new(lines).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .title(" Keys & audio (Esc closes) ")
+            .border_style(Style::default().fg(FAINT)),
+    );
     frame.render_widget(help, popup);
 }
 
@@ -1008,11 +1717,11 @@ mod tests {
         assert!(content.contains("Details"), "side panel missing");
     }
 
-    /// The player bar is one shining thin line with no track name:
-    /// status icon, progress, state/volume, time. At 20 rows it sits
-    /// directly above the footer.
+    /// The player bar is a rounded three-row block at the very bottom:
+    /// shiny title in the top border, thick progress in the middle,
+    /// time/volume in the bottom border. The footer sits above it.
     #[test]
-    fn player_bar_is_one_shining_row() {
+    fn player_bar_is_rounded_block_at_bottom() {
         let backend = TestBackend::new(100, 20);
         let mut terminal = Terminal::new(backend).unwrap();
         let mut app = test_app();
@@ -1020,38 +1729,65 @@ mod tests {
         terminal.draw(|f| draw(f, &mut app)).unwrap();
         let lines = rows(&terminal, 100, 20);
         assert_eq!(lines.len(), 20);
-        // Row 18: the whole player bar. Row 19: footer hints.
+        // Row 16: footer hints (above the player). Rows 17-19: block.
         assert!(
-            !lines[18].contains("Song"),
-            "track name should not be in the bar:\n{}",
+            lines[16].contains("Enter play"),
+            "footer should sit above the player bar:\n{}",
+            lines[16]
+        );
+        assert!(
+            lines[17].contains('╭') && lines[17].contains('╮') && lines[17].contains("Song"),
+            "rounded top border with title missing:\n{}",
+            lines[17]
+        );
+        assert!(
+            lines[17].contains(ICON_PLAY),
+            "play icon missing from top border:\n{}",
+            lines[17]
+        );
+        assert!(
+            lines[18].contains('│') && lines[18].contains('─'),
+            "thick progress row missing:\n{}",
             lines[18]
         );
         assert!(
-            lines[18].trim_end().ends_with("3:00"),
-            "player time should end the row:\n{}",
-            lines[18]
-        );
-        assert!(lines[18].contains('─'), "thin bar missing:\n{}", lines[18]);
-        assert!(
-            lines[18].contains(ICON_PLAY),
-            "play icon missing:\n{}",
-            lines[18]
+            lines[19].contains('╰') && lines[19].contains('╯'),
+            "rounded bottom border missing:\n{}",
+            lines[19]
         );
         assert!(
-            lines[18].contains("100%"),
-            "volume missing from bar:\n{}",
-            lines[18]
+            lines[19].contains("3:00") && lines[19].contains("100%"),
+            "time/volume missing from bottom border:\n{}",
+            lines[19]
         );
         assert_eq!(
-            lines[18].chars().count(),
+            lines[17].chars().count(),
             100,
-            "bar should fill the width exactly:\n{}",
-            lines[18]
+            "top border should fill the width exactly:\n{}",
+            lines[17]
         );
-        assert!(
-            lines[19].contains("Enter play"),
-            "footer hints missing:\n{}",
-            lines[19]
+        // Progress track geometry for mouse seeking: middle row (18),
+        // columns 1..99.
+        assert_eq!(app.bar_track, Some((18, 1, 98)));
+    }
+
+    #[test]
+    fn shine_helpers_are_smooth_and_bounded() {
+        assert!((shine_glow(5.0, 5.0, 3.0) - 1.0).abs() < 1e-9);
+        assert!(shine_glow(60.0, 5.0, 3.0) < 1e-6);
+        assert!(shine_glow(6.0, 5.0, 3.0) > shine_glow(8.0, 5.0, 3.0));
+        assert!(shine_glow(4.0, 5.0, 3.0) > shine_glow(2.0, 5.0, 3.0));
+        assert_eq!(
+            lerp_rgb((0, 0, 0), (255, 255, 255), 0.5),
+            Color::Rgb(128, 128, 128)
+        );
+        assert_eq!(
+            lerp_rgb(ACCENT_RGB, WHITE_RGB, 2.0),
+            Color::Rgb(255, 255, 255)
+        );
+        assert_eq!(
+            lerp_rgb(ACCENT_RGB, WHITE_RGB, -1.0),
+            Color::Rgb(0, 200, 200)
         );
     }
 
@@ -1190,27 +1926,30 @@ mod tests {
         let mut terminal = Terminal::new(backend).unwrap();
         terminal.draw(|f| draw(f, &mut app)).unwrap();
         let lines = rows(&terminal, 80, 24);
-        // Player bar (second from bottom): time survives at the right
-        // edge and the bar itself is present.
+        // Player block (bottom three rows at 24 rows: 21 top border,
+        // 22 progress, 23 bottom border with the time).
         assert!(
-            lines[22].trim_end().ends_with("3:45"),
-            "player time pushed off:\n{}",
-            lines[22]
+            lines[21].contains('…'),
+            "player title not truncated:\n{}",
+            lines[21]
         );
         assert!(lines[22].contains('─'), "thin bar missing:\n{}", lines[22]);
-        // The bar carries no track name, so nothing to truncate there;
-        // the list row below shows the end-truncation instead.
         assert!(
-            lines[2].contains('…'),
-            "list title not truncated:\n{}",
-            lines[2]
+            lines[23].contains("3:45"),
+            "player time pushed off:\n{}",
+            lines[23]
         );
-        // List row keeps its duration (followed by the side panel text
-        // on the same terminal row).
+        // Library rows start at row 4 (header, Library heading, column
+        // headers, separator, then the first track row).
         assert!(
-            lines[2].contains("3:45"),
+            lines[4].contains('…'),
+            "list title not truncated:\n{}",
+            lines[4]
+        );
+        assert!(
+            lines[4].contains("3:45"),
             "list duration pushed off:\n{}",
-            lines[2]
+            lines[4]
         );
     }
 
@@ -1237,6 +1976,158 @@ mod tests {
     }
 
     #[test]
+    fn grouped_library_renders_artist_headers_and_columns() {
+        let mk = |title: &str, artist: &str| crate::library::Track {
+            path: std::path::PathBuf::from(format!("/music/{title}.mp3")),
+            title: title.to_string(),
+            artist: artist.to_string(),
+            album: "Album".to_string(),
+            duration_secs: Some(180.0),
+            source: crate::library::TrackSource::Local,
+            detail: String::new(),
+            art_url: String::new(),
+        };
+        let tracks = vec![
+            mk("One", "Alpha Artist"),
+            mk("Two", "Beta Artist"),
+            mk("Three", "Alpha Artist"),
+        ];
+        let mut app = App::new(tracks, "/music".to_string(), false, 1.0);
+        app.group_mode = crate::app::GroupMode::Artist;
+        let backend = TestBackend::new(130, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol().to_string())
+            .collect();
+        assert!(text.contains("TITLE"), "column headers missing:\n{text}");
+        assert!(text.contains("ARTIST"), "artist column missing");
+        assert!(text.contains("Alpha Artist"), "group header missing");
+        assert!(text.contains("Beta Artist"), "second group header missing");
+        assert!(text.contains("2 tracks"), "group count missing");
+        assert!(text.contains("Three"), "grouped track missing");
+        assert!(app.lib_rows.contains(&Some(0)), "mouse row map missing");
+        assert!(app.lib_rows.contains(&None), "header rows unmapped");
+        // Transparent background: no zebra or group-header fills; the
+        // only painted rows are the selection highlight (Rgb 44,44,44).
+        let fills: std::collections::HashSet<Color> = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.bg)
+            .filter(|c| *c != Color::Reset)
+            .collect();
+        assert!(
+            fills.iter().all(|c| *c == SELECTED_BG),
+            "unexpected row fills: {fills:?}"
+        );
+    }
+
+    #[test]
+    fn library_columns_survive_narrow_and_wide_terminals() {
+        for w in [50u16, 80, 120, 180] {
+            let backend = TestBackend::new(w, 24);
+            let mut terminal = Terminal::new(backend).unwrap();
+            let mut app = test_app();
+            terminal.draw(|f| draw(f, &mut app)).unwrap();
+            let text: String = terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol().to_string())
+                .collect();
+            assert!(text.contains("Song"), "track missing at width {w}");
+            assert!(text.contains("3:00"), "duration missing at width {w}");
+            assert!(text.contains("TIME"), "time header missing at width {w}");
+        }
+    }
+
+    #[test]
+    fn popup_backgrounds_are_transparent() {
+        for mode in [crate::app::Mode::Help, crate::app::Mode::AudioInfo] {
+            let backend = TestBackend::new(100, 30);
+            let mut terminal = Terminal::new(backend).unwrap();
+            let mut app = test_app();
+            app.mode = mode;
+            terminal.draw(|f| draw(f, &mut app)).unwrap();
+            let buf = terminal.backend().buffer();
+            let blacks = buf
+                .content()
+                .iter()
+                .filter(|c| c.bg == Color::Black)
+                .count();
+            assert_eq!(
+                blacks, 0,
+                "popup in mode {mode:?} paints a black background"
+            );
+            // And the popup really rendered (border corner present).
+            let text: String = buf
+                .content()
+                .iter()
+                .map(|c| c.symbol().to_string())
+                .collect();
+            assert!(text.contains('┌'), "popup border missing in mode {mode:?}");
+        }
+    }
+
+    #[test]
+    fn favorite_star_renders_in_library() {
+        let backend = TestBackend::new(100, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut app = test_app();
+        app.favorites.insert(crate::app::track_key(&app.tracks[0]));
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol().to_string())
+            .collect();
+        assert!(text.contains(ICON_STAR), "favorite star missing:\n{text}");
+    }
+
+    #[test]
+    fn long_library_renders_scrollbar() {
+        let tracks: Vec<crate::library::Track> = (0..60)
+            .map(|i| crate::library::Track {
+                path: std::path::PathBuf::from(format!("/music/track{i:02}.mp3")),
+                title: format!("Track {i:02}"),
+                artist: "Artist".to_string(),
+                album: "Album".to_string(),
+                duration_secs: Some(180.0),
+                source: crate::library::TrackSource::Local,
+                detail: String::new(),
+                art_url: String::new(),
+            })
+            .collect();
+        let mut app = App::new(tracks, "/music".to_string(), false, 1.0);
+        app.move_bottom();
+        let backend = TestBackend::new(100, 16);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol().to_string())
+            .collect();
+        assert!(text.contains('█'), "scrollbar thumb missing:\n{text}");
+        assert!(
+            text.contains("Track 59"),
+            "last track not scrolled into view"
+        );
+        assert!(app.lib_offset > 0, "list did not scroll to the bottom");
+    }
+
+    #[test]
     fn renders_tiny_terminals_without_panic() {
         for (w, h) in [(40u16, 10u16), (24, 8), (10, 4)] {
             let backend = TestBackend::new(w, h);
@@ -1254,6 +2145,14 @@ mod tests {
         let mut terminal = Terminal::new(backend).unwrap();
         let mut app = App::new(Vec::new(), "/music".to_string(), false, 0.8);
         terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let content: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol().to_string())
+            .collect();
+        assert!(content.contains("No tracks here."), "empty state missing");
         app.mode = crate::app::Mode::Help;
         terminal.draw(|f| draw(f, &mut app)).unwrap();
         let content: String = terminal
@@ -1264,6 +2163,5 @@ mod tests {
             .map(|c| c.symbol().to_string())
             .collect();
         assert!(content.contains("Keys"), "help popup missing");
-        assert!(content.contains("No tracks match."), "empty state missing");
     }
 }

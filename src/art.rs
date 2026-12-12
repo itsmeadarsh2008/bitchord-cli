@@ -168,7 +168,11 @@ fn cache() -> &'static Mutex<HashMap<PathBuf, ArtState>> {
 /// Art for `path`, decoding in the background on first request. `None`
 /// while pending or when the track has no cover (callers show a
 /// placeholder tile).
-pub fn art_for(path: &Path, video_id: Option<&str>) -> Option<Arc<CachedArt>> {
+pub fn art_for(
+    path: &Path,
+    video_id: Option<&str>,
+    art_url: Option<&str>,
+) -> Option<Arc<CachedArt>> {
     let key = path.to_path_buf();
     let mut map = cache().lock().unwrap_or_else(|e| e.into_inner());
     match map.get(&key) {
@@ -181,10 +185,16 @@ pub fn art_for(path: &Path, video_id: Option<&str>) -> Option<Arc<CachedArt>> {
 
     let path = path.to_path_buf();
     let video_id = video_id.map(str::to_string);
+    let art_url = art_url.filter(|u| !u.is_empty()).map(str::to_string);
     std::thread::Builder::new()
         .name("bitchord-art".to_string())
         .spawn(move || {
             let bytes = crate::library::embedded_art(&path)
+                .or_else(|| {
+                    art_url
+                        .as_deref()
+                        .and_then(|u| fetch_bytes(&artwork_at(u, 512)))
+                })
                 .or_else(|| video_id.as_deref().and_then(fetch_art));
             let art = bytes.as_deref().and_then(decode_image).and_then(|image| {
                 grid_image(&image, FALLBACK_COLS, FALLBACK_ROWS)

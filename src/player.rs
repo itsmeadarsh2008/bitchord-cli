@@ -65,6 +65,12 @@ struct SharedQueue {
     volume_bits: AtomicU32,
     out_rate: u32,
     out_channels: u16,
+    /// Source sample rate of the loaded track (0 = none loaded).
+    src_rate: AtomicU64,
+    /// Source channel count of the loaded track.
+    src_channels: AtomicU64,
+    /// Source bits per sample of the loaded track.
+    src_bits: AtomicU64,
 }
 
 impl SharedQueue {
@@ -90,6 +96,21 @@ struct MpvStream {
     handle: MpvHandle,
     events: mpsc::Receiver<MpvEvent>,
     url: String,
+    /// Watch-page URL this stream was resolved from (retry target).
+    watch_url: String,
+    /// This spawn plays a pre-resolved direct media URL (fast start);
+    /// on failure, fall back to the watch URL through mpv's own hook.
+    used_resolved: bool,
+    /// Whether this mpv process was spawned with the configured session.
+    signed_in: bool,
+    /// Whether this stream was spawned in bit-perfect (exclusive) mode.
+    bit_perfect: bool,
+    /// Declared source bit depth from the stream response (0 = unknown).
+    bit_depth: u64,
+    /// Declared codec from the stream response.
+    codec: String,
+    /// Declared bitrate in bits/sec (0 = unknown).
+    bitrate: u64,
     /// This spawn used the configured session, so a refusal can be retried
     /// anonymously for public videos.
     retry_anonymous: bool,
@@ -129,6 +150,9 @@ impl Player {
                     volume_bits: AtomicU32::new(DEFAULT_VOLUME.to_bits()),
                     out_rate: rate,
                     out_channels: channels,
+                    src_rate: AtomicU64::new(0),
+                    src_channels: AtomicU64::new(0),
+                    src_bits: AtomicU64::new(0),
                 });
 
                 let cb_shared = Arc::clone(&shared);
@@ -185,6 +209,9 @@ impl Player {
                     volume_bits: AtomicU32::new(DEFAULT_VOLUME.to_bits()),
                     out_rate: 48_000,
                     out_channels: 2,
+                    src_rate: AtomicU64::new(0),
+                    src_channels: AtomicU64::new(0),
+                    src_bits: AtomicU64::new(0),
                 });
                 Self::dummy(events, &shared)
             }
@@ -228,9 +255,47 @@ impl Player {
     }
 
     /// Stream `url` through mpv, replacing anything currently playing.
-    /// Returns false when mpv could not be started (caller falls back to
+    /// `watch_url` is the page URL `url` may have been resolved from
+    /// (equal to `url` when playing the page directly). Returns false
+    /// when mpv could not be started (caller falls back to
     /// download-then-play). The local decoder is parked either way.
-    pub fn play_stream(&self, track: &Track, url: &str) -> bool {
+    /// A live mpv process with matching auth is reused via `loadfile`,
+    /// making track changes near-instant.
+    pub fn play_stream(
+        &self,
+        track: &Track,
+        url: &str,
+        watch_url: &str,
+        resolved: Option<&crate::addons::ResolvedStream>,
+    ) -> bool {
+        // A session gets the whole track; anonymous stream URLs are capped
+        // at roughly a minute of media on throttled networks.
+        let signed_in = crate::ytmusic::cookie_file().is_some();
+        let used_resolved = url != watch_url;
+        let (decl_bits, decl_codec, decl_bitrate) = match resolved {
+            Some(r) => (r.bit_depth, r.codec.clone(), r.bitrate),
+            None => (0, String::new(), 0),
+        };
+        {
+            let mut guard = self.mpv.lock().unwrap();
+            if let Some(stream) = guard.as_mut() {
+                if stream.signed_in == signed_in {
+                    stream.url = url.to_string();
+                    stream.watch_url = watch_url.to_string();
+                    stream.used_resolved = used_resolved;
+                    stream.bit_depth = decl_bits;
+                    stream.codec = decl_codec.clone();
+                    stream.bitrate = decl_bitrate;
+                    stream.retry_anonymous = signed_in;
+                    stream.handle.send(MpvCmd::LoadFile(url.to_string()));
+                    stream.handle.send(MpvCmd::SetVolume(self.volume()));
+                    drop(guard);
+                    *self.current.lock().unwrap() = Some(track.clone());
+                    self.shared.paused.store(false, Ordering::Relaxed);
+                    return true;
+                }
+            }
+        }
         self.kill_mpv();
         // Park the local pipeline so the two backends never overlap.
         if let Some(tx) = &self.cmd_tx {
@@ -238,9 +303,6 @@ impl Player {
         }
         self.shared.frames_played.store(0, Ordering::Relaxed);
         self.shared.buf.lock().unwrap().clear();
-        // A session gets the whole track; anonymous stream URLs are capped
-        // at roughly a minute of media on throttled networks.
-        let signed_in = crate::ytmusic::cookie_file().is_some();
         match MpvHandle::spawn_with_auth(url, crate::mpv::default_sock_path(), signed_in) {
             Ok((handle, events)) => {
                 *self.current.lock().unwrap() = Some(track.clone());
@@ -250,6 +312,13 @@ impl Player {
                     handle,
                     events,
                     url: url.to_string(),
+                    watch_url: watch_url.to_string(),
+                    used_resolved,
+                    signed_in,
+                    bit_perfect: crate::mpv::bit_perfect_enabled(),
+                    bit_depth: decl_bits,
+                    codec: decl_codec,
+                    bitrate: decl_bitrate,
                     retry_anonymous: signed_in,
                 });
                 true
@@ -263,6 +332,17 @@ impl Player {
 
     /// Start playing `track`, replacing anything currently playing.
     pub fn play(&self, track: &Track) {
+        // Bit-perfect mode: local files go through mpv's exclusive path
+        // instead of the Symphonia pipeline (whose linear resampler and
+        // shared-mode output cannot pass samples through untouched).
+        // Symphonia still handles scanning, probing and cover art.
+        if crate::mpv::bit_perfect_enabled() {
+            let url = track.path.to_string_lossy().into_owned();
+            if self.play_stream(track, &url, &url, None) {
+                return;
+            }
+            // mpv unavailable: fall through to the Symphonia pipeline.
+        }
         self.kill_mpv();
         *self.current.lock().unwrap() = Some(track.clone());
         self.shared.frames_played.store(0, Ordering::Relaxed);
@@ -408,7 +488,8 @@ impl Player {
     /// Drain pending backend events (call once per UI tick).
     pub fn poll_events(&self) -> Vec<PlayerEvent> {
         let mut out: Vec<PlayerEvent> = self.events.try_iter().collect();
-        let mut retry_msg: Option<String> = None;
+        // (message, watch_url, fall_back_to_watch_page)
+        let mut retry_msg: Option<(String, String, bool)> = None;
         {
             let mut guard = self.mpv.lock().unwrap();
             if let Some(stream) = guard.as_mut() {
@@ -416,11 +497,27 @@ impl Player {
                     match e {
                         MpvEvent::Ended => out.push(PlayerEvent::Ended),
                         MpvEvent::Error(msg) => {
-                            // A stale session should not strand a public
-                            // video: one anonymous retry. Genuine network
-                            // and solver failures fail either way.
-                            if stream.retry_anonymous && crate::ytmusic::session_refused(&msg) {
-                                retry_msg = Some(msg);
+                            // Exclusive mode that never got going (failed
+                            // open): remember it and respawn shared, like
+                            // upstream's failed-open cache. Checked before
+                            // position ever advanced.
+                            if stream.bit_perfect
+                                && (stream.handle.shared.position_secs() == 0.0
+                                    || msg.contains("bit-perfect"))
+                            {
+                                crate::mpv::mark_bit_perfect_failed();
+                                retry_msg = Some((msg, stream.watch_url.clone(), true));
+                            } else if stream.used_resolved {
+                                // A resolved direct URL that fails (capped,
+                                // expired, throttled) falls back to mpv's own
+                                // extraction from the watch page, once.
+                                retry_msg = Some((msg, stream.watch_url.clone(), true));
+                            } else if stream.retry_anonymous
+                                && crate::ytmusic::session_refused(&msg)
+                            {
+                                // A stale session should not strand a public
+                                // video: one anonymous retry.
+                                retry_msg = Some((msg, stream.watch_url.clone(), false));
                             } else {
                                 out.push(PlayerEvent::Error(msg));
                             }
@@ -429,24 +526,38 @@ impl Player {
                 }
             }
         }
-        if let Some(msg) = retry_msg {
+        if let Some((msg, watch_url, to_watch_page)) = retry_msg {
             let old = self.mpv.lock().unwrap().take();
             if let Some(stream) = old {
-                let url = stream.url;
                 drop(stream.handle);
-                match MpvHandle::spawn(&url, crate::mpv::default_sock_path()) {
+                let signed_in = to_watch_page && crate::ytmusic::cookie_file().is_some();
+                let spawned = if to_watch_page {
+                    MpvHandle::spawn_with_auth(
+                        &watch_url,
+                        crate::mpv::default_sock_path(),
+                        signed_in,
+                    )
+                } else {
+                    MpvHandle::spawn(&watch_url, crate::mpv::default_sock_path())
+                };
+                match spawned {
                     Ok((handle, events)) => {
                         handle.send(MpvCmd::SetVolume(self.volume()));
                         *self.mpv.lock().unwrap() = Some(MpvStream {
                             handle,
                             events,
-                            url,
-                            retry_anonymous: false,
+                            url: watch_url.clone(),
+                            watch_url,
+                            used_resolved: false,
+                            signed_in,
+                            bit_perfect: crate::mpv::bit_perfect_enabled(),
+                            bit_depth: 0,
+                            codec: String::new(),
+                            bitrate: 0,
+                            retry_anonymous: signed_in,
                         });
                     }
-                    Err(e) => out.push(PlayerEvent::Error(format!(
-                        "{msg}; anonymous retry failed: {e}"
-                    ))),
+                    Err(e) => out.push(PlayerEvent::Error(format!("{msg}; retry failed: {e}"))),
                 }
             }
         }
@@ -476,10 +587,83 @@ impl Player {
         self.has_output
     }
 
+    /// Shared mpv state when a stream is active (for pipeline display).
+    pub fn mpv_shared(&self) -> Option<Arc<crate::mpv::MpvShared>> {
+        self.mpv
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|s| Arc::clone(&s.handle.shared))
+    }
+
+    /// Source sample rate of the loaded local track (0 = none/mpv).
+    pub fn src_rate_hz(&self) -> u64 {
+        self.shared.src_rate.load(Ordering::Relaxed)
+    }
+
+    /// Source channel count of the loaded local track.
+    pub fn src_channels(&self) -> u64 {
+        self.shared.src_channels.load(Ordering::Relaxed)
+    }
+
+    /// Source bits per sample of the loaded local track.
+    pub fn src_bits(&self) -> u64 {
+        self.shared.src_bits.load(Ordering::Relaxed)
+    }
+
+    /// Output device sample rate (local pipeline).
+    pub fn out_rate_hz(&self) -> u32 {
+        self.shared.out_rate
+    }
+
+    /// Whether the active mpv stream was spawned bit-perfect (exclusive).
+    pub fn mpv_bit_perfect(&self) -> bool {
+        self.mpv
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|s| s.bit_perfect)
+            .unwrap_or(false)
+    }
+
+    /// Declared source bit depth for the active stream (0 = unknown).
+    pub fn stream_bit_depth(&self) -> u64 {
+        self.mpv
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|s| s.bit_depth)
+            .unwrap_or(0)
+    }
+
+    /// Declared codec for the active stream (empty = unknown).
+    pub fn stream_codec(&self) -> String {
+        self.mpv
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|s| s.codec.clone())
+            .unwrap_or_default()
+    }
+
+    /// Declared bitrate (bps) for the active stream (0 = unknown).
+    pub fn stream_bitrate(&self) -> u64 {
+        self.mpv
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|s| s.bitrate)
+            .unwrap_or(0)
+    }
+
     /// Short label for the output, shown in the TUI footer.
     pub fn out_label(&self) -> String {
         if self.mpv.lock().unwrap().is_some() {
-            return "mpv stream".to_string();
+            return if crate::mpv::bit_perfect_enabled() {
+                "mpv · bit-perfect".to_string()
+            } else {
+                "mpv stream".to_string()
+            };
         }
         self.out_label.clone()
     }
@@ -556,6 +740,8 @@ struct Active {
     decoder: Box<dyn symphonia::core::codecs::Decoder>,
     track_id: u32,
     resampler: Resampler,
+    /// Source bits per sample (0 = unknown).
+    bits: u32,
     eof: bool,
 }
 
@@ -788,6 +974,13 @@ fn handle_command(
                     *shared.end_target.lock().unwrap() = None;
                     shared.frames_played.store(0, Ordering::Relaxed);
                     shared.paused.store(false, Ordering::Relaxed);
+                    shared
+                        .src_rate
+                        .store(a.resampler.src_rate as u64, Ordering::Relaxed);
+                    shared
+                        .src_channels
+                        .store(a.resampler.src_ch as u64, Ordering::Relaxed);
+                    shared.src_bits.store(a.bits as u64, Ordering::Relaxed);
                     *active = Some(a);
                 }
                 Err(e) => {
@@ -804,6 +997,9 @@ fn handle_command(
             shared.buf.lock().unwrap().clear();
             *shared.end_target.lock().unwrap() = None;
             shared.frames_played.store(0, Ordering::Relaxed);
+            shared.src_rate.store(0, Ordering::Relaxed);
+            shared.src_channels.store(0, Ordering::Relaxed);
+            shared.src_bits.store(0, Ordering::Relaxed);
         }
         Command::SeekTo(target) => {
             if let Some(a) = active.as_mut() {
@@ -861,12 +1057,42 @@ fn open_track(track: &Track, out_rate: u32, out_ch: usize) -> anyhow::Result<Act
         decoder,
         track_id,
         resampler: Resampler::new(src_rate, out_rate, src_ch, out_ch),
+        bits: params.bits_per_sample.unwrap_or_else(|| {
+            params
+                .sample_format
+                .map(|f| format_bits(f) as u32)
+                .unwrap_or(0)
+        }),
         eof: false,
     })
 }
 
+/// Bits per sample for a Symphonia sample format.
+fn format_bits(fmt: symphonia::core::sample::SampleFormat) -> u64 {
+    use symphonia::core::sample::SampleFormat as SF;
+    match fmt {
+        SF::U8 | SF::S8 => 8,
+        SF::U16 | SF::S16 => 16,
+        SF::U24 | SF::S24 => 24,
+        SF::U32 | SF::S32 | SF::F32 => 32,
+        SF::F64 => 64,
+    }
+}
+
 /// Convert one decoded buffer to output samples and enqueue them.
 fn push_decoded(resampler: &mut Resampler, decoded: AudioBufferRef, shared: &SharedQueue) {
+    // Lossy containers often report no bit depth; the decoded frame's
+    // own sample format (f32 for most decoders) fills it in for display.
+    if shared.src_bits.load(Ordering::Relaxed) == 0 {
+        let frame_bits = match decoded {
+            AudioBufferRef::U8(_) | AudioBufferRef::S8(_) => 8,
+            AudioBufferRef::U16(_) | AudioBufferRef::S16(_) => 16,
+            AudioBufferRef::U24(_) | AudioBufferRef::S24(_) => 24,
+            AudioBufferRef::U32(_) | AudioBufferRef::S32(_) | AudioBufferRef::F32(_) => 32,
+            AudioBufferRef::F64(_) => 64,
+        };
+        shared.src_bits.store(frame_bits, Ordering::Relaxed);
+    }
     let spec = *decoded.spec();
     let frames = decoded.frames();
     let mut sample_buf = SampleBuffer::<f32>::new(frames as u64, spec);
@@ -1108,7 +1334,12 @@ for raw in f:
             art_url: String::new(),
         };
         assert!(
-            player.play_stream(&track, "https://example.invalid/watch?v=testvid"),
+            player.play_stream(
+                &track,
+                "https://example.invalid/watch?v=testvid",
+                "https://example.invalid/watch?v=testvid",
+                None,
+            ),
             "fake mpv should start"
         );
 
@@ -1180,7 +1411,12 @@ for raw in f:
             art_url: String::new(),
         };
         assert!(
-            player.play_stream(&track, "https://example.invalid/watch?v=testvid"),
+            player.play_stream(
+                &track,
+                "https://example.invalid/watch?v=testvid",
+                "https://example.invalid/watch?v=testvid",
+                None,
+            ),
             "fake mpv should start"
         );
         assert!(!player.paused(), "stream starts unpaused");
@@ -1207,6 +1443,221 @@ for raw in f:
         assert!(
             spawns.lines().all(|l| l == "anon"),
             "no session configured, spawns should stay anonymous:\n{spawns}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Fake mpv that logs spawns and loadfile commands and always
+    /// progresses, for the persistent-player reuse test.
+    const LOADFILE_MPV: &str = r#"#!/usr/bin/env python3
+import json, os, socket, sys, time
+arglog = os.environ["MPV_ARGLOG"]
+with open(arglog, "a") as f:
+    f.write("spawn\n")
+sock_path = None
+for a in sys.argv[1:]:
+    if a.startswith("--input-ipc-server="):
+        sock_path = a.split("=", 1)[1]
+if os.path.exists(sock_path):
+    os.unlink(sock_path)
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(sock_path)
+srv.listen(1)
+srv.settimeout(10)
+conn, _ = srv.accept()
+conn.settimeout(5)
+f = conn.makefile("r")
+t0 = time.time()
+paused = False
+for raw in f:
+    try:
+        msg = json.loads(raw)
+    except Exception:
+        continue
+    rid = msg.get("request_id", 0)
+    cmd = msg.get("command", [])
+    if not isinstance(cmd, list) or not cmd:
+        continue
+    if cmd[0] == "get_property":
+        prop = cmd[1] if len(cmd) > 1 else ""
+        el = time.time() - t0
+        if prop == "time-pos":
+            data = el % 60.0
+        elif prop == "duration":
+            data = 60.0
+        elif prop == "eof-reached":
+            data = False
+        elif prop == "idle-active":
+            data = False
+        elif prop == "pause":
+            data = paused
+        else:
+            data = None
+        conn.sendall((json.dumps({"request_id": rid, "error": "success", "data": data}) + "\n").encode())
+    elif cmd[0] == "loadfile":
+        with open(arglog, "a") as fh:
+            fh.write("load:" + (cmd[1] if len(cmd) > 1 else "") + "\n")
+        t0 = time.time()
+        conn.sendall((json.dumps({"request_id": rid, "error": "success"}) + "\n").encode())
+    elif cmd[0] == "set_property" and len(cmd) > 2:
+        if cmd[1] == "pause":
+            paused = cmd[2] in ("yes", True)
+        conn.sendall((json.dumps({"request_id": rid, "error": "success"}) + "\n").encode())
+    else:
+        conn.sendall((json.dumps({"request_id": rid, "error": "success"}) + "\n").encode())
+"#;
+
+    #[test]
+    fn stream_reuses_mpv_via_loadfile() {
+        use std::os::unix::fs::PermissionsExt;
+        let _mpv = crate::test_support::MPV_BIN_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _env = crate::test_support::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::env::remove_var("BITCHORD_COOKIES");
+        let dir = std::env::temp_dir().join("bitchord-test-player-loadfile");
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("fake-loadfile-mpv");
+        std::fs::write(&fake, LOADFILE_MPV).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let arglog = dir.join("spawns.txt");
+        std::env::set_var("MPV_BIN", &fake);
+        std::env::set_var("MPV_ARGLOG", &arglog);
+
+        let player = Player::new();
+        let mk_track = |id: &str| crate::library::Track {
+            path: dir.join(format!("{id}.m4a")),
+            title: id.to_string(),
+            artist: String::new(),
+            album: String::new(),
+            duration_secs: Some(60.0),
+            source: crate::library::TrackSource::YouTube {
+                video_id: id.to_string(),
+            },
+            detail: String::new(),
+            art_url: String::new(),
+        };
+        assert!(
+            player.play_stream(
+                &mk_track("vid001"),
+                "https://example.invalid/v1",
+                "https://example.invalid/v1",
+                None,
+            ),
+            "first play should spawn"
+        );
+        // Wait until playback is actually progressing.
+        let mut progressing = false;
+        for _ in 0..60 {
+            for _ in player.poll_events() {}
+            if player.position_secs() > 0.05 {
+                progressing = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(progressing, "first stream never progressed");
+
+        assert!(
+            player.play_stream(
+                &mk_track("vid002"),
+                "https://example.invalid/v2",
+                "https://example.invalid/v2",
+                None,
+            ),
+            "second play should reuse"
+        );
+        std::thread::sleep(Duration::from_millis(400));
+        let mut errors = Vec::new();
+        for _ in 0..20 {
+            for e in player.poll_events() {
+                if let PlayerEvent::Error(m) = e {
+                    errors.push(m);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        drop(player);
+        std::env::remove_var("MPV_BIN");
+        std::env::remove_var("MPV_ARGLOG");
+        let log = std::fs::read_to_string(&arglog).unwrap_or_default();
+        assert_eq!(
+            log.lines().filter(|l| *l == "spawn").count(),
+            1,
+            "mpv should spawn once:\n{log}"
+        );
+        assert!(
+            log.lines().any(|l| l == "load:https://example.invalid/v2"),
+            "second track should loadfile:\n{log}"
+        );
+        assert!(errors.is_empty(), "reuse surfaced errors: {errors:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn bit_perfect_routes_local_through_mpv() {
+        use std::os::unix::fs::PermissionsExt;
+        let _mpv = crate::test_support::MPV_BIN_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _env = crate::test_support::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::env::remove_var("BITCHORD_COOKIES");
+        std::env::set_var("BITCHORD_BIT_PERFECT", "1");
+        crate::mpv::reset_bit_perfect_failed();
+        let dir = std::env::temp_dir().join("bitchord-test-player-bitperfect");
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("fake-bp-mpv");
+        std::fs::write(&fake, LOADFILE_MPV).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let arglog = dir.join("spawns.txt");
+        let _ = std::fs::remove_file(&arglog);
+        std::env::set_var("MPV_BIN", &fake);
+        std::env::set_var("MPV_ARGLOG", &arglog);
+
+        let player = Player::new();
+        let track = crate::library::Track {
+            path: std::path::PathBuf::from("/music/local.flac"),
+            title: "Local".to_string(),
+            artist: String::new(),
+            album: String::new(),
+            duration_secs: Some(60.0),
+            source: crate::library::TrackSource::Local,
+            detail: String::new(),
+            art_url: String::new(),
+        };
+        player.play(&track);
+        assert_eq!(player.out_label(), "mpv · bit-perfect");
+        std::thread::sleep(Duration::from_millis(400));
+        // A second local track reuses the process via loadfile.
+        let track2 = crate::library::Track {
+            path: std::path::PathBuf::from("/music/other.flac"),
+            title: "Other".to_string(),
+            artist: String::new(),
+            album: String::new(),
+            duration_secs: Some(60.0),
+            source: crate::library::TrackSource::Local,
+            detail: String::new(),
+            art_url: String::new(),
+        };
+        player.play(&track2);
+        std::thread::sleep(Duration::from_millis(400));
+        drop(player);
+        std::env::remove_var("MPV_BIN");
+        std::env::remove_var("MPV_ARGLOG");
+        std::env::remove_var("BITCHORD_BIT_PERFECT");
+        let log = std::fs::read_to_string(&arglog).unwrap_or_default();
+        assert_eq!(
+            log.lines().filter(|l| *l == "spawn").count(),
+            1,
+            "mpv should spawn once:\n{log}"
+        );
+        assert!(
+            log.lines().any(|l| l == "load:/music/other.flac"),
+            "second local track should loadfile through mpv:\n{log}"
         );
         std::fs::remove_dir_all(&dir).ok();
     }

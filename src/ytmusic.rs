@@ -226,6 +226,129 @@ pub fn is_cached(video_id: &str) -> bool {
     p.is_file() && p.metadata().map(|m| m.len() > 0).unwrap_or(false)
 }
 
+// -- Resolved stream URLs -------------------------------------------------
+// One yt-dlp extraction (`-g`) yields a direct googlevideo URL that both
+// instant playback (mpv loadfile) and the cache download can reuse, so
+// browsing/preloading pays the extraction cost once, ahead of time.
+
+type StreamCache =
+    std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, (String, u64)>>>;
+
+fn stream_cache() -> &'static StreamCache {
+    static CACHE: std::sync::OnceLock<StreamCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()))
+    })
+}
+
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Fresh cached direct stream URL for `video_id`, if one was resolved.
+pub fn cached_stream_url(video_id: &str) -> Option<String> {
+    let mut map = stream_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let (url, expires) = map.get(video_id)?;
+    if *expires > now_unix() + 120 {
+        Some(url.clone())
+    } else {
+        map.remove(video_id);
+        None
+    }
+}
+
+fn cache_stream_url(video_id: &str, url: String) {
+    let expires = stream_expiry(&url);
+    stream_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(video_id.to_string(), (url, expires));
+}
+
+/// Drop a cached URL (e.g. after a 403 from it).
+pub fn invalidate_stream_url(video_id: &str) {
+    stream_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(video_id);
+}
+
+fn stream_expiry(url: &str) -> u64 {
+    if let Some(pos) = url.find("expire=") {
+        let digits: String = url[pos + 7..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if let Ok(exp) = digits.parse::<u64>() {
+            return exp;
+        }
+    }
+    now_unix() + 3600
+}
+
+/// Background resolver: one thread owning a request channel. Each id is
+/// resolved once (duplicates hit the cache check) via `yt-dlp -g`.
+pub fn spawn_stream_resolver() -> mpsc::Sender<String> {
+    let (tx, rx) = mpsc::channel::<String>();
+    std::thread::Builder::new()
+        .name("bitchord-yt-resolve".to_string())
+        .spawn(move || {
+            while let Ok(video_id) = rx.recv() {
+                if cached_stream_url(&video_id).is_some() {
+                    continue;
+                }
+                if let Some(url) = resolve_stream_url(&video_id) {
+                    cache_stream_url(&video_id, url);
+                }
+            }
+        })
+        .ok();
+    tx
+}
+
+fn resolve_stream_url(video_id: &str) -> Option<String> {
+    let cmd = std::env::var("BITCHORD_YTDLP").unwrap_or_else(|_| "yt-dlp".to_string());
+    let url = format!("https://www.youtube.com/watch?v={video_id}");
+    let mut args: Vec<String> = vec![
+        "--no-playlist".into(),
+        "--no-warnings".into(),
+        "-f".into(),
+        "bestaudio".into(),
+        "--socket-timeout".into(),
+        "15".into(),
+        "--retries".into(),
+        "1".into(),
+    ];
+    if let Some(runtime) = js_runtime() {
+        args.push("--js-runtimes".into());
+        args.push(runtime);
+        args.push("--remote-components".into());
+        args.push("ejs:github".into());
+    }
+    if let Some(cookies) = cookie_file() {
+        args.push("--cookies".into());
+        args.push(cookies);
+    }
+    if let Some(extractor_args) = ytdlp_extractor_args() {
+        args.push("--extractor-args".into());
+        args.push(extractor_args);
+    }
+    args.push("-g".into());
+    args.push("--".into());
+    args.push(url);
+    let out = std::process::Command::new(&cmd).args(&args).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.lines().map(|l| l.trim().to_string()).find(|l| {
+        l.starts_with("http") && (l.contains("googlevideo") || l.contains("videoplayback"))
+    })
+}
+
 /// Shared YouTube client: API handle + HTTP client + tokio runtime.
 #[derive(Clone)]
 pub struct YtClient {
@@ -599,16 +722,32 @@ async fn download_song(
         let _ = std::fs::remove_file(&path);
     }
 
+    // Tier 2.5: reuse the stream URL resolved for playback — one
+    // extraction serves both, so this is a plain HTTP fetch.
+    let mut resolved_file: Option<PathBuf> = None;
+    if let Some(url) = cached_stream_url(&video_id) {
+        match download_from_url(http, &url, &stem, tx).await {
+            Ok(path) => resolved_file = Some(path),
+            Err(_) => {
+                invalidate_stream_url(&video_id);
+                remove_scratch(&stem);
+            }
+        }
+    }
+
     // Tier 3: whatever audio exists (often opus, which mpv streams fine
     // but Symphonia cannot decode). Transcode it into the cache.
-    let any = match download_via_ytdlp(&video_id, "bestaudio", &stem) {
-        Ok(path) => path,
-        Err(dlp_err) => {
-            remove_scratch(&stem);
-            return Err(anyhow::anyhow!(
-                "download {video_id} failed ({native_err:#}); yt-dlp: {dlp_err:#}"
-            ));
-        }
+    let any = match resolved_file {
+        Some(path) => path,
+        None => match download_via_ytdlp(&video_id, "bestaudio", &stem) {
+            Ok(path) => path,
+            Err(dlp_err) => {
+                remove_scratch(&stem);
+                return Err(anyhow::anyhow!(
+                    "download {video_id} failed ({native_err:#}); yt-dlp: {dlp_err:#}"
+                ));
+            }
+        },
     };
     let finished = (|| -> Result<()> {
         if is_direct_container(&any) {
@@ -694,6 +833,55 @@ async fn download_native(
     }
     std::fs::rename(&tmp, &dest).context("cannot finalize cache file")?;
     Ok(())
+}
+
+/// Fetch a resolved direct stream URL to `stem.<ext>`, reporting
+/// progress. The extension comes from the URL's `mime` parameter (or
+/// the response content-type), defaulting to m4a.
+async fn download_from_url(
+    http: &rusty_ytdl::reqwest::Client,
+    url: &str,
+    stem: &std::path::Path,
+    tx: &mpsc::Sender<DownloadProgress>,
+) -> Result<PathBuf> {
+    let resp = http.get(url).send().await.context("stream fetch failed")?;
+    if !resp.status().is_success() {
+        anyhow::bail!("stream fetch HTTP {}", resp.status());
+    }
+    let header_webm = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.contains("webm"));
+    let ext = if url.contains("mime=audio%2Fwebm") || url.contains("mime=audio/webm") || header_webm
+    {
+        "webm"
+    } else {
+        "m4a"
+    };
+    let total = resp.content_length().filter(|&n| n > 0);
+    let _ = tx.send(DownloadProgress::Started { total_bytes: total });
+    let path = PathBuf::from(format!("{}.{ext}", stem.display()));
+    let mut file = std::fs::File::create(&path).context("cannot write cache file")?;
+    let mut resp = resp;
+    let mut downloaded: u64 = 0;
+    while let Some(chunk) = resp.chunk().await.context("stream interrupted")? {
+        file.write_all(&chunk).context("cannot write cache file")?;
+        downloaded += chunk.len() as u64;
+        let _ = tx.send(DownloadProgress::Progress {
+            downloaded_bytes: downloaded,
+            total_bytes: total,
+        });
+    }
+    file.flush().ok();
+    drop(file);
+    if let Some(total) = total {
+        if downloaded != total {
+            let _ = std::fs::remove_file(&path);
+            anyhow::bail!("stream download incomplete ({downloaded} of {total} bytes)");
+        }
+    }
+    Ok(path)
 }
 
 /// Download with the `yt-dlp` binary when installed, using the given
@@ -1158,6 +1346,27 @@ mod tests {
             build_extractor_args(&["web.gvs+A".to_string(), "android.gvs+B".to_string()]),
             Some("youtube:po_token=web.gvs+A,android.gvs+B".to_string())
         );
+    }
+
+    #[test]
+    fn stream_url_cache_roundtrip_and_expiry() {
+        let id = "cachetest01";
+        invalidate_stream_url(id);
+        cache_stream_url(
+            id,
+            "https://rr1---sn-x.googlevideo.com/videoplayback?expire=9999999999".to_string(),
+        );
+        assert_eq!(
+            cached_stream_url(id).as_deref(),
+            Some("https://rr1---sn-x.googlevideo.com/videoplayback?expire=9999999999")
+        );
+        // Expired between now and the 120s safety margin: treated as gone.
+        cache_stream_url(
+            id,
+            "https://rr1---sn-x.googlevideo.com/videoplayback?expire=1".to_string(),
+        );
+        assert_eq!(cached_stream_url(id), None);
+        invalidate_stream_url(id);
     }
 
     #[test]

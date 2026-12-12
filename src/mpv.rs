@@ -30,6 +30,8 @@ const CONNECT_GAP: Duration = Duration::from_millis(100);
 /// Commands sent to the mpv worker thread.
 #[derive(Debug, Clone)]
 pub enum MpvCmd {
+    /// Load a (new) URL into the running instance, replacing the current file.
+    LoadFile(String),
     TogglePause,
     SeekBy(f64),
     SeekTo(f64),
@@ -56,6 +58,24 @@ pub struct MpvShared {
     paused: AtomicBool,
     /// Set when the handle is torn down so socket errors exit silently.
     dead: AtomicBool,
+    /// Decoded stream sample rate (Hz), 0 = unknown.
+    rate_hz: AtomicU64,
+    /// Decoded stream channel count, 0 = unknown.
+    channels: AtomicU64,
+    /// Output sample rate (Hz), 0 = unknown.
+    out_rate_hz: AtomicU64,
+    /// Output channel count, 0 = unknown.
+    out_channels: AtomicU64,
+    /// Stream bitrate (bps), 0 = unknown.
+    bitrate: AtomicU64,
+    /// Output sample format name (e.g. "s16").
+    out_format: std::sync::Mutex<String>,
+    /// Sample format name (e.g. "s16", "flac" params format string).
+    sample_format: std::sync::Mutex<String>,
+    /// Codec name from `audio-codec` (e.g. "FLAC", "mp3").
+    codec: std::sync::Mutex<String>,
+    /// Active audio output driver name (mpv `ao` property).
+    ao_name: std::sync::Mutex<String>,
 }
 
 impl MpvShared {
@@ -66,7 +86,73 @@ impl MpvShared {
             has_dur: AtomicBool::new(false),
             paused: AtomicBool::new(false),
             dead: AtomicBool::new(false),
+            rate_hz: AtomicU64::new(0),
+            channels: AtomicU64::new(0),
+            out_rate_hz: AtomicU64::new(0),
+            out_channels: AtomicU64::new(0),
+            bitrate: AtomicU64::new(0),
+            out_format: std::sync::Mutex::new(String::new()),
+            sample_format: std::sync::Mutex::new(String::new()),
+            codec: std::sync::Mutex::new(String::new()),
+            ao_name: std::sync::Mutex::new(String::new()),
         }
+    }
+
+    pub fn rate_hz(&self) -> u64 {
+        self.rate_hz.load(Ordering::Relaxed)
+    }
+
+    pub fn channels(&self) -> u64 {
+        self.channels.load(Ordering::Relaxed)
+    }
+
+    pub fn out_rate_hz(&self) -> u64 {
+        self.out_rate_hz.load(Ordering::Relaxed)
+    }
+
+    pub fn out_channels(&self) -> u64 {
+        self.out_channels.load(Ordering::Relaxed)
+    }
+
+    pub fn bitrate(&self) -> u64 {
+        self.bitrate.load(Ordering::Relaxed)
+    }
+
+    pub fn out_format(&self) -> String {
+        self.out_format
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn codec(&self) -> String {
+        self.codec.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn sample_format(&self) -> String {
+        self.sample_format
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn ao_name(&self) -> String {
+        self.ao_name
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn reset_stream_params(&self) {
+        self.rate_hz.store(0, Ordering::Relaxed);
+        self.channels.store(0, Ordering::Relaxed);
+        self.out_rate_hz.store(0, Ordering::Relaxed);
+        self.out_channels.store(0, Ordering::Relaxed);
+        self.bitrate.store(0, Ordering::Relaxed);
+        *self.out_format.lock().unwrap_or_else(|e| e.into_inner()) = String::new();
+        *self.sample_format.lock().unwrap_or_else(|e| e.into_inner()) = String::new();
+        *self.codec.lock().unwrap_or_else(|e| e.into_inner()) = String::new();
+        *self.ao_name.lock().unwrap_or_else(|e| e.into_inner()) = String::new();
     }
 
     pub fn position_secs(&self) -> f64 {
@@ -151,6 +237,16 @@ impl MpvHandle {
         ])
         .arg(format!("--input-ipc-server={}", sock_path.display()))
         .arg(format!("--log-file={}", log_path.display()));
+        if bit_perfect_enabled() {
+            // Exclusive audio path at unity gain: samples reach the
+            // device untouched. Opt-in because exclusive mode fails on
+            // some PipeWire setups (the default `pipewire` AO loops on
+            // "no target node available" there; the PulseAudio backend
+            // accepts exclusive streams on PipeWire/Pulse systems).
+            cmd.arg("--ao=pulse");
+            cmd.arg("--audio-exclusive=yes");
+            cmd.arg("--volume-max=100");
+        }
         // The session, JS challenge solver and PO tokens ride along to
         // yt-dlp untouched. One `-append` per key: a comma-separated
         // raw-options value would split the commas in a PO token list and
@@ -240,6 +336,36 @@ impl Drop for MpvHandle {
     }
 }
 
+/// Whether bit-perfect (exclusive-mode) mpv playback is requested via
+/// `BITCHORD_BIT_PERFECT=1`. Off by default: exclusive mode fails on
+/// some PipeWire setups, while shared mode at 100% volume already
+/// passes samples through unresampled when rates match. A device that
+/// refused exclusive mode once is remembered (mirroring upstream
+/// BitChord's failed-open cache) so later tracks don't retry it.
+static BIT_PERFECT_FAILED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn bit_perfect_enabled() -> bool {
+    !BIT_PERFECT_FAILED.load(std::sync::atomic::Ordering::Relaxed)
+        && std::env::var("BITCHORD_BIT_PERFECT").is_ok_and(|v| v.trim() == "1")
+}
+
+/// Remember that exclusive mode failed to start; `bit_perfect_enabled`
+/// stays false for the rest of the process.
+pub fn mark_bit_perfect_failed() {
+    BIT_PERFECT_FAILED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether exclusive mode was already remembered as failed.
+pub fn bit_perfect_failed() -> bool {
+    BIT_PERFECT_FAILED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+pub(crate) fn reset_bit_perfect_failed() {
+    BIT_PERFECT_FAILED.store(false, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Default socket path for one mpv instance.
 pub fn default_sock_path() -> std::path::PathBuf {
     std::env::temp_dir().join(format!("bitchord-mpv-{}.sock", std::process::id()))
@@ -280,6 +406,13 @@ fn worker_loop(
     let mut started = false;
     // Consecutive ticks idle without ever starting: unplayable input.
     let mut idle_streak = 0u32;
+    // A load is in flight (argv URL at spawn, or a LoadFile). The
+    // idle-streak error only applies while expecting; after a track ends
+    // the worker parks here instead of erroring, ready for the next load.
+    let mut expecting = true;
+    // Exclusive-mode failure detection via the mpv log (silent failures
+    // where position advances but no audio reaches the device).
+    let exclusive = bit_perfect_enabled();
 
     loop {
         // 1. Commands first so pause/seek feel instant.
@@ -289,6 +422,16 @@ fn worker_loop(
                 MpvCmd::Quit => {
                     quit = true;
                     break;
+                }
+                MpvCmd::LoadFile(url) => {
+                    send_cmd(&mut writer, &mut request_id, &["loadfile", &url, "replace"]);
+                    started = false;
+                    expecting = true;
+                    idle_streak = 0;
+                    shared.pos_ms.store(0, Ordering::Relaxed);
+                    shared.has_dur.store(false, Ordering::Relaxed);
+                    shared.set_paused(false);
+                    shared.reset_stream_params();
                 }
                 MpvCmd::TogglePause => {
                     let p = !shared.paused.load(Ordering::Relaxed);
@@ -339,8 +482,21 @@ fn worker_loop(
                 send_query(&mut writer, &mut request_id, "eof-reached"),
                 send_query(&mut writer, &mut request_id, "pause"),
                 send_query(&mut writer, &mut request_id, "idle-active"),
+                send_query(&mut writer, &mut request_id, "audio-params/samplerate"),
+                send_query(&mut writer, &mut request_id, "audio-params/channel-count"),
+                send_query(&mut writer, &mut request_id, "audio-params/format"),
+                send_query(&mut writer, &mut request_id, "ao"),
+                send_query(&mut writer, &mut request_id, "audio-out-params/samplerate"),
+                send_query(
+                    &mut writer,
+                    &mut request_id,
+                    "audio-out-params/channel-count",
+                ),
+                send_query(&mut writer, &mut request_id, "audio-codec"),
+                send_query(&mut writer, &mut request_id, "audio-bitrate"),
+                send_query(&mut writer, &mut request_id, "audio-out-params/format"),
             ];
-            let mut got = [None, None, None, None, None];
+            let mut got: [Option<serde_json::Value>; 14] = Default::default();
             loop {
                 line.clear();
                 match reader.read_line(&mut line) {
@@ -405,11 +561,64 @@ fn worker_loop(
                 .take()
                 .and_then(|v| v.get("data").and_then(|d| d.as_bool()))
                 .unwrap_or(false);
-            if eof || (started && idle) {
-                let _ = event_tx.send(MpvEvent::Ended);
-                return;
+            if let Some(v) = got[5].take() {
+                if let Some(r) = v.get("data").and_then(|d| d.as_u64()) {
+                    shared.rate_hz.store(r, Ordering::Relaxed);
+                }
             }
-            if idle && !started {
+            if let Some(v) = got[6].take() {
+                if let Some(c) = v.get("data").and_then(|d| d.as_u64()) {
+                    shared.channels.store(c, Ordering::Relaxed);
+                }
+            }
+            if let Some(v) = got[7].take() {
+                if let Some(s) = v.get("data").and_then(|d| d.as_str()) {
+                    *shared
+                        .sample_format
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = s.to_string();
+                }
+            }
+            if let Some(v) = got[8].take() {
+                if let Some(s) = v.get("data").and_then(|d| d.as_str()) {
+                    if !s.is_empty() {
+                        *shared.ao_name.lock().unwrap_or_else(|e| e.into_inner()) = s.to_string();
+                    }
+                }
+            }
+            if let Some(v) = got[9].take() {
+                if let Some(r) = v.get("data").and_then(|d| d.as_u64()) {
+                    shared.out_rate_hz.store(r, Ordering::Relaxed);
+                }
+            }
+            if let Some(v) = got[10].take() {
+                if let Some(c) = v.get("data").and_then(|d| d.as_u64()) {
+                    shared.out_channels.store(c, Ordering::Relaxed);
+                }
+            }
+            if let Some(v) = got[11].take() {
+                if let Some(s) = v.get("data").and_then(|d| d.as_str()) {
+                    *shared.codec.lock().unwrap_or_else(|e| e.into_inner()) = s.to_string();
+                }
+            }
+            if let Some(v) = got[12].take() {
+                if let Some(b) = v.get("data").and_then(|d| d.as_u64()) {
+                    shared.bitrate.store(b, Ordering::Relaxed);
+                }
+            }
+            if let Some(v) = got[13].take() {
+                if let Some(s) = v.get("data").and_then(|d| d.as_str()) {
+                    *shared.out_format.lock().unwrap_or_else(|e| e.into_inner()) = s.to_string();
+                }
+            }
+            if started && (eof || idle) {
+                let _ = event_tx.send(MpvEvent::Ended);
+                // Park: stay alive for the next LoadFile instead of exiting.
+                started = false;
+                expecting = false;
+                idle_streak = 0;
+            }
+            if expecting && idle && !started {
                 // Loaded nothing for a while: bad URL, missing backend,
                 // throttled media, or a login wall. Pull mpv's own diagnosis
                 // from its log.
@@ -426,10 +635,39 @@ fn worker_loop(
             } else {
                 idle_streak = 0;
             }
+            if exclusive && log_tail_has_exclusive_failure(&log_path) {
+                let _ = event_tx.send(MpvEvent::Error(
+                    "bit-perfect exclusive output unavailable".to_string(),
+                ));
+                return;
+            }
         }
 
         std::thread::sleep(POLL_INTERVAL);
     }
+}
+
+/// Whether the mpv log tail shows the exclusive audio backend failing
+/// to open (PipeWire: "no target node available" in a reload loop,
+/// during which playback advances silently with no sound).
+fn log_tail_has_exclusive_failure(path: &std::path::Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    if len == 0 {
+        return false;
+    }
+    if f.seek(SeekFrom::Start(len.saturating_sub(8192))).is_err() {
+        return false;
+    }
+    let mut buf = Vec::new();
+    if f.read_to_end(&mut buf).is_err() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&buf).to_lowercase();
+    text.contains("no target node") || text.contains("error during playback")
 }
 
 fn send_cmd(writer: &mut UnixStream, next_id: &mut u64, args: &[&str]) -> u64 {
@@ -904,6 +1142,88 @@ for raw in f:
                 "--ytdl-raw-options-append=extractor-args=youtube:po_token=web.gvs+TOK123"
             ),
             "po token dropped from the anonymous spawn:\n{args}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn bit_perfect_env_toggle() {
+        let _guard = crate::test_support::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::env::remove_var("BITCHORD_BIT_PERFECT");
+        assert!(!bit_perfect_enabled());
+        std::env::set_var("BITCHORD_BIT_PERFECT", "1");
+        assert!(bit_perfect_enabled());
+        // A failed open is remembered for the rest of the process.
+        mark_bit_perfect_failed();
+        assert!(!bit_perfect_enabled());
+        reset_bit_perfect_failed();
+        assert!(bit_perfect_enabled());
+        std::env::set_var("BITCHORD_BIT_PERFECT", "0");
+        assert!(!bit_perfect_enabled());
+        std::env::remove_var("BITCHORD_BIT_PERFECT");
+    }
+
+    #[test]
+    fn exclusive_failure_log_detection() {
+        let dir = std::env::temp_dir().join("bitchord-test-mpv-excl-log");
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("mpv.log");
+        std::fs::write(
+            &log,
+            "[ao/pipewire] Stream state changed: old_state=paused state=error error=no target node available\n",
+        )
+        .unwrap();
+        assert!(log_tail_has_exclusive_failure(&log));
+        std::fs::write(&log, "[cplayer] AO: [pulse] 44100Hz mono 1ch s16\n").unwrap();
+        assert!(!log_tail_has_exclusive_failure(&log));
+        assert!(!log_tail_has_exclusive_failure(&dir.join("missing.log")));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn bitperfect_env_reaches_mpv_args() {
+        use std::os::unix::fs::PermissionsExt;
+        let _guard = mpv_guard();
+        let _env = crate::test_support::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        reset_bit_perfect_failed();
+        std::env::set_var("BITCHORD_BIT_PERFECT", "1");
+        let dir = std::env::temp_dir().join("bitchord-test-mpv-bp-args");
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("fake-bp-args");
+        std::fs::write(&fake, NEVER_LOADS).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::env::set_var("MPV_BIN", &fake);
+        let arglog = dir.join("argv.txt");
+        let _ = std::fs::remove_file(&arglog);
+        std::env::set_var("MPV_ARGLOG", &arglog);
+        let (mut handle, _rx) =
+            MpvHandle::spawn("https://example.invalid/x", dir.join("bp.sock")).expect("spawn");
+        let mut args = String::new();
+        for _ in 0..50 {
+            if let Ok(text) = std::fs::read_to_string(&arglog) {
+                if !text.trim().is_empty() {
+                    args = text;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        handle.kill();
+        std::env::remove_var("MPV_BIN");
+        std::env::remove_var("MPV_ARGLOG");
+        std::env::remove_var("BITCHORD_BIT_PERFECT");
+        assert!(args.contains("--ao=pulse"), "pulse AO missing:\n{args}");
+        assert!(
+            args.contains("--audio-exclusive=yes"),
+            "exclusive missing:\n{args}"
+        );
+        assert!(
+            args.contains("--volume-max=100"),
+            "volume cap missing:\n{args}"
         );
         std::fs::remove_dir_all(&dir).ok();
     }

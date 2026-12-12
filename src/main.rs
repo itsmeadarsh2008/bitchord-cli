@@ -6,8 +6,8 @@
 mod addons;
 mod app;
 mod art;
-mod mpv;
 mod library;
+mod mpv;
 mod player;
 mod ui;
 mod ytmusic;
@@ -28,7 +28,10 @@ use std::time::Duration;
 
 use anyhow::Context;
 use clap::Parser;
-use crossterm::event::{self, Event, KeyCode, KeyModifiers};
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyModifiers, MouseButton,
+    MouseEventKind,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
@@ -40,7 +43,11 @@ use app::{App, Mode, RepeatMode, Source};
 
 /// BitChord in your terminal: a local-library music player.
 #[derive(Debug, Parser)]
-#[command(name = "bitchord", version, about = "BitChord CLI — terminal music player")]
+#[command(
+    name = "bitchord",
+    version,
+    about = "BitChord CLI — terminal music player"
+)]
 struct Cli {
     /// Music directory (or a single audio file) to play.
     /// Defaults to ~/Music when it exists, else the current directory.
@@ -115,7 +122,8 @@ fn home_music_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("Music"))
 }
 
-/// Main loop: poll input, pump the player, redraw at ~10 fps.
+/// Main loop: poll input, pump the player, redraw every tick
+/// (~120 fps while animating, ~10 fps when idle).
 fn run_tui(app: &mut App, music_path: &PathBuf) -> anyhow::Result<()> {
     enable_raw_mode().context("cannot enable terminal raw mode")?;
     let mut stdout = io::stdout();
@@ -124,10 +132,14 @@ fn run_tui(app: &mut App, music_path: &PathBuf) -> anyhow::Result<()> {
     let mut terminal = Terminal::new(backend).context("cannot init terminal")?;
     // Query graphics support before the event loop reads stdin.
     app.init_art_picker();
+    // Mouse: click to select in the library, double-click to play,
+    // wheel to scroll. Enabled after the picker query consumed stdin.
+    let _ = execute!(terminal.backend_mut(), EnableMouseCapture);
 
     let result = run_loop(&mut terminal, app, music_path);
 
     // Always restore the terminal, even after an error.
+    let _ = execute!(terminal.backend_mut(), DisableMouseCapture);
     let _ = disable_raw_mode();
     let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
 
@@ -139,8 +151,30 @@ fn run_loop(
     app: &mut App,
     music_path: &PathBuf,
 ) -> anyhow::Result<()> {
+    let mut prev_mode = app.mode;
     loop {
         app.pump_events();
+        // Closing a popup must force a full redraw: the cells under it
+        // that belong to the album art are marked Skip, so ratatui's
+        // diff would otherwise never repaint them and the popup's
+        // border/text would stay burned into the image.
+        if prev_mode != app.mode {
+            if matches!(prev_mode, Mode::Help | Mode::AudioInfo) && app.mode == Mode::Normal {
+                // Force a full repaint: resizing to the current area
+                // clears the backend and resets ratatui's previous
+                // buffer, so the next draw rewrites every cell —
+                // including the Skip-marked album-art cells that the
+                // diff would otherwise never repaint, leaving the
+                // popup's border burned into the image. (terminal.clear
+                // is avoided: it queries the cursor position on stdin
+                // first, which can fail or swallow input on some
+                // terminals.)
+                if let Ok(size) = terminal.size() {
+                    let _ = terminal.resize(ratatui::layout::Rect::from(size));
+                }
+            }
+            prev_mode = app.mode;
+        }
         terminal
             .draw(|frame| ui::draw(frame, app))
             .context("cannot draw UI")?;
@@ -148,18 +182,26 @@ fn run_loop(
         if app.kitty_clear_pending {
             app.kitty_clear_pending = false;
             use std::io::Write as _;
-            let _ = terminal
-                .backend_mut()
-                .write_all(b"\x1b_Ga=d,d=A,q=2\x1b\\");
+            let _ = terminal.backend_mut().write_all(b"\x1b_Ga=d,d=A,q=2\x1b\\");
         }
 
-        if event::poll(Duration::from_millis(100)).context("cannot poll input")? {
+        // Frame pacing: while the player bar animates (playing or
+        // buffering) poll at ~120 fps so the shine/EQ sweeps glide;
+        // when idle/paused a lazy 10 fps tick is plenty (input still
+        // wakes the poll instantly either way).
+        let tick = if app.animating() {
+            Duration::from_millis(8)
+        } else {
+            Duration::from_millis(100)
+        };
+        if event::poll(tick).context("cannot poll input")? {
             match event::read().context("cannot read input")? {
                 Event::Key(key) if key.kind != event::KeyEventKind::Release => {
                     if handle_key(app, music_path, key.code, key.modifiers) {
                         return Ok(());
                     }
                 }
+                Event::Mouse(mouse) => handle_mouse(app, mouse),
                 Event::Resize(_, _) => {}
                 _ => {}
             }
@@ -167,13 +209,57 @@ fn run_loop(
     }
 }
 
+/// Mouse input in Normal mode: click a library row to select it,
+/// double-click to play, wheel over the list to scroll, and
+/// click/drag on the player bar's progress track to seek. Popups
+/// and search keep their modal behaviour (mouse ignored there).
+fn handle_mouse(app: &mut App, mouse: crossterm::event::MouseEvent) {
+    if app.mode != Mode::Normal {
+        return;
+    }
+    match mouse.kind {
+        MouseEventKind::Down(MouseButton::Left) => {
+            // The player bar's progress track is seekable: press
+            // seeks, then dragging scrubs until release.
+            if app.bar_row_hit(mouse.row) && app.seek_bar_at(mouse.column) {
+                app.scrubbing = true;
+            } else {
+                app.mouse_select(mouse.column, mouse.row);
+            }
+        }
+        MouseEventKind::Drag(MouseButton::Left) => {
+            if app.scrubbing {
+                app.seek_bar_at(mouse.column);
+            }
+        }
+        MouseEventKind::Up(MouseButton::Left) => {
+            app.scrubbing = false;
+        }
+        MouseEventKind::ScrollDown | MouseEventKind::ScrollRight
+            if in_library(app, mouse.column, mouse.row) =>
+        {
+            app.move_down(3);
+        }
+        MouseEventKind::ScrollUp | MouseEventKind::ScrollLeft
+            if in_library(app, mouse.column, mouse.row) =>
+        {
+            app.move_up(3);
+        }
+        _ => {}
+    }
+}
+
+fn in_library(app: &App, col: u16, row: u16) -> bool {
+    match app.lib_area {
+        Some((x, y, w, h)) => {
+            col >= x && row >= y && col < x.saturating_add(w) && row < y.saturating_add(h)
+        }
+        None => false,
+    }
+}
+
 /// Handle one keypress. Returns true when the app should quit.
-fn handle_key(
-    app: &mut App,
-    music_path: &PathBuf,
-    code: KeyCode,
-    mods: KeyModifiers,
-) -> bool {
+fn handle_key(app: &mut App, music_path: &PathBuf, code: KeyCode, mods: KeyModifiers) -> bool {
     // Search mode eats nearly everything as text.
     if app.mode == Mode::Search {
         match code {
@@ -209,6 +295,17 @@ fn handle_key(
         return false;
     }
 
+    // Audio pipeline overlay: Esc/b closes, ? switches to help, q quits.
+    if app.mode == Mode::AudioInfo {
+        match code {
+            KeyCode::Esc | KeyCode::Char('b') => app.mode = Mode::Normal,
+            KeyCode::Char('?') => app.mode = Mode::Help,
+            KeyCode::Char('q') => return true,
+            _ => {}
+        }
+        return false;
+    }
+
     // Help overlay: Esc/? closes, q still quits.
     if app.mode == Mode::Help {
         match code {
@@ -229,8 +326,17 @@ fn handle_key(
         }
         KeyCode::Char('j') | KeyCode::Down => app.move_down(if shift { 10 } else { 1 }),
         KeyCode::Char('k') | KeyCode::Up => app.move_up(if shift { 10 } else { 1 }),
-        KeyCode::Char('g') => app.move_top(),
-        KeyCode::Char('G') => app.move_bottom(),
+        KeyCode::Char('g') | KeyCode::Home => app.move_top(),
+        KeyCode::Char('G') | KeyCode::End => app.move_bottom(),
+        KeyCode::PageDown => app.move_down(10),
+        KeyCode::PageUp => app.move_up(10),
+        KeyCode::Char('o') => app.cycle_sort(),
+        KeyCode::Char('O') => app.toggle_sort_dir(),
+        KeyCode::Char('v') => app.cycle_group(),
+        KeyCode::Char('l') => app.toggle_favorite_selected(),
+        KeyCode::Char('L') => app.toggle_fav_only(),
+        KeyCode::Char('t') => app.jump_to_current(),
+        KeyCode::Char('b') => app.mode = Mode::AudioInfo,
         KeyCode::Enter => app.play_selected(),
         KeyCode::Char(' ') => app.player.toggle_pause(),
         KeyCode::Char('n') => app.next(),
@@ -238,7 +344,7 @@ fn handle_key(
         KeyCode::Right | KeyCode::Char('f') => {
             app.player.seek_by(if shift { 30.0 } else { 5.0 });
         }
-        KeyCode::Left | KeyCode::Char('b') => {
+        KeyCode::Left => {
             app.player.seek_by(if shift { -30.0 } else { -5.0 });
         }
         KeyCode::Char('-') | KeyCode::Char('_') => {

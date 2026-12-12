@@ -37,13 +37,19 @@ Keys:
 | Key | Action |
 | --- | ------ |
 | `1` / `2` | local library / YouTube Music |
-| `j/k`, `↑/↓` | move (`Shift` = ×10), `g`/`G` top/bottom |
-| `Enter` | play (downloads first on YouTube when uncached) |
+| `j/k`, `↑/↓` | move (`Shift` = ×10), `g`/`G` top/bottom, `PgUp`/`PgDn` ±10 |
+| `Enter` | play highlighted track, or pause/resume when it's already playing (downloads first on YouTube when uncached) |
+| `o` / `O` | cycle library sort (source → title → artist → album → time) / reverse it |
+| `v` | group library rows: flat → by artist → by album |
+| `l` / `L` | favorite/unfavorite the highlighted track (persisted in `~/.config/bitchord/favorites.txt`) / show favorites only |
+| `t` | jump the highlight to the playing track |
+| mouse | click a library row to select, double-click to play, wheel to scroll, click/drag on the player-bar progress track to seek |
 | `Space` | pause / resume |
 | `n` / `p` | next / previous (restarts track past 3s) |
 | `←` / `→` | seek ∓5s (`Shift` = ∓30s) |
 | `-` / `=` | volume down / up |
 | `s` / `r` | shuffle / cycle repeat off → all → one |
+| `b` | audio pipeline info popup |
 | `/` | search (on YouTube, `Enter` searches online) |
 | `R` | rescan library / reload cached downloads |
 | `?` | help, `q` | quit |
@@ -118,6 +124,18 @@ Protocol (`<addon> …`):
 Searches and fetches time out after 20s / 180s and report errors in the
 footer instead of hanging. An example addon using `yt-dlp` lives in
 [`examples/ytsearch-addon.sh`](examples/ytsearch-addon.sh).
+
+HTTP addons speaking the upstream BitChord addon protocol
+(`GET /manifest.json`, `/search?q=`, `/stream/{id}` — see
+<https://bitchord.kushagrasingh.in/docs>) install by URL: drop a
+`name.url` file containing the addon's root (or manifest) URL into the
+addons directory, or list URLs in `BITCHORD_ADDONS_URLS`
+(comma-separated). They appear as tabs like executable addons; playback
+streams directly through mpv and fills the cache behind it unless the
+manifest sets `allowDownloads: 0`. One limit: addons that declare
+`bitchordAuth` require the official Android app's hardware-backed proof,
+which this client cannot produce — those report a clear error instead of
+search results (addons without the flag work normally).
 
 ## License
 
