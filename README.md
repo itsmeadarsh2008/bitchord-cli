@@ -43,6 +43,7 @@ Keys:
 | `v` | group library rows: flat → by artist → by album |
 | `l` / `L` | favorite/unfavorite the highlighted track (persisted in `~/.config/bitchord/favorites.txt`) / show favorites only |
 | `t` | jump the highlight to the playing track |
+| `c` | library view: tracks → albums → artists catalogs (each entry shows its cover art; `Enter` opens, `Esc` backs out) |
 | mouse | click a library row to select, double-click to play, wheel to scroll, click/drag on the player-bar progress track to seek |
 | `Space` | pause / resume |
 | `n` / `p` | next / previous (restarts track past 3s) |

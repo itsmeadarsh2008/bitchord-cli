@@ -63,6 +63,10 @@ struct SharedQueue {
     paused: AtomicBool,
     /// f32 bits, so the callback stays lock-free.
     volume_bits: AtomicU32,
+    /// Fade multiplier (1 = full volume): the callback ramps it toward
+    /// 0 while paused and back to 1 on resume, so stops never hard-cut
+    /// mid-waveform (the click/pop of an instant mute).
+    fade_bits: AtomicU32,
     out_rate: u32,
     out_channels: u16,
     /// Source sample rate of the loaded track (0 = none loaded).
@@ -148,6 +152,7 @@ impl Player {
                     frames_played: AtomicU64::new(0),
                     paused: AtomicBool::new(false),
                     volume_bits: AtomicU32::new(DEFAULT_VOLUME.to_bits()),
+                    fade_bits: AtomicU32::new(1.0f32.to_bits()),
                     out_rate: rate,
                     out_channels: channels,
                     src_rate: AtomicU64::new(0),
@@ -207,6 +212,7 @@ impl Player {
                     frames_played: AtomicU64::new(0),
                     paused: AtomicBool::new(true),
                     volume_bits: AtomicU32::new(DEFAULT_VOLUME.to_bits()),
+                    fade_bits: AtomicU32::new(1.0f32.to_bits()),
                     out_rate: 48_000,
                     out_channels: 2,
                     src_rate: AtomicU64::new(0),
@@ -330,6 +336,37 @@ impl Player {
         }
     }
 
+    /// Fade current audio to silence before a buffer clear or process
+    /// kill, so replacing or stopping a track never hard-cuts
+    /// mid-waveform (the click/pop of an instant mute).
+    fn fade_out_current(&self) {
+        // mpv backend: ramp its device volume down; the caller kills it.
+        if self
+            .mpv
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|s| !s.handle.shared.paused())
+        {
+            let v0 = self.volume();
+            for i in 1..=6 {
+                self.mpv_send(MpvCmd::SetVolume(v0 * (1.0 - i as f32 / 6.0)));
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            return;
+        }
+        // Local backend: flag pause and let the output callback ramp its
+        // own gain down; the sleep outlasts the ~60 ms fade.
+        if !self.has_output {
+            return;
+        }
+        if self.current.lock().unwrap().is_none() || self.shared.paused.load(Ordering::Relaxed) {
+            return;
+        }
+        self.shared.paused.store(true, Ordering::Relaxed);
+        std::thread::sleep(std::time::Duration::from_millis(90));
+    }
+
     /// Start playing `track`, replacing anything currently playing.
     pub fn play(&self, track: &Track) {
         // Bit-perfect mode: local files go through mpv's exclusive path
@@ -343,10 +380,16 @@ impl Player {
             }
             // mpv unavailable: fall through to the Symphonia pipeline.
         }
+        self.fade_out_current();
         self.kill_mpv();
         *self.current.lock().unwrap() = Some(track.clone());
         self.shared.frames_played.store(0, Ordering::Relaxed);
         self.shared.paused.store(false, Ordering::Relaxed);
+        // Attack from silence: the callback fades back up instead of
+        // punching in mid-waveform.
+        self.shared
+            .fade_bits
+            .store(0.0f32.to_bits(), Ordering::Relaxed);
         *self.shared.end_target.lock().unwrap() = None;
         self.shared.buf.lock().unwrap().clear();
 
@@ -403,6 +446,7 @@ impl Player {
 
     /// Stop playback and forget the current track.
     pub fn stop(&self) {
+        self.fade_out_current();
         self.kill_mpv();
         if let Some(tx) = &self.cmd_tx {
             let _ = tx.send(Command::Stop);
@@ -704,32 +748,54 @@ fn open_output_spec() -> Option<(cpal::Device, u32, u16, cpal::StreamConfig)> {
 }
 
 /// CPAL data callback: drain the shared queue, applying pause + volume.
-/// The position clock advances only by frames actually taken from the queue.
+/// Pause and resume ramp a fade multiplier over ~60 ms instead of
+/// hard-cutting, so stops never click mid-waveform. The position clock
+/// advances only by frames actually taken from the queue.
 fn output_callback(data: &mut [f32], shared: &SharedQueue) {
-    if shared.paused.load(Ordering::Relaxed) {
+    let paused = shared.paused.load(Ordering::Relaxed);
+    let mut gain = f32::from_bits(shared.fade_bits.load(Ordering::Relaxed));
+    // Full-scale fade over ~60 ms at the output rate.
+    let step = 1.0 / (0.06 * shared.out_rate.max(1) as f32);
+    if paused && gain <= 0.0 {
+        // Fully faded: hold silence without draining, so the position
+        // stays frozen while paused.
+        shared.fade_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
         data.fill(0.0);
         return;
     }
+    let target = if paused { 0.0 } else { 1.0 };
     let volume = shared.volume();
     let channels = shared.out_channels.max(1) as usize;
     let mut buf = shared.buf.lock().unwrap();
     let mut consumed_frames = 0u64;
     for frame in data.chunks_mut(channels) {
         let n = frame.len();
+        // Advance the fade once per frame so every channel matches.
+        gain = approach(gain, target, step);
         if buf.len() < n {
             frame.fill(0.0);
             continue;
         }
         let drained: Vec<f32> = buf.drain(..n).collect();
         for (dst, sample) in frame.iter_mut().zip(drained) {
-            *dst = sample * volume;
+            *dst = sample * volume * gain;
         }
         consumed_frames += 1;
     }
+    shared.fade_bits.store(gain.to_bits(), Ordering::Relaxed);
     if consumed_frames > 0 {
         shared
             .frames_played
             .fetch_add(consumed_frames, Ordering::Relaxed);
+    }
+}
+
+/// Move `gain` toward `target` by at most `step` without overshooting.
+fn approach(gain: f32, target: f32, step: f32) -> f32 {
+    if gain < target {
+        (gain + step).min(target)
+    } else {
+        (gain - step).max(target)
     }
 }
 
@@ -1144,6 +1210,75 @@ fn apply_seek(active: &mut Active, shared: &SharedQueue, target: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn loud_queue() -> SharedQueue {
+        SharedQueue {
+            buf: Mutex::new(vec![1.0f32; 48_000].into_iter().collect()),
+            end_target: Mutex::new(None),
+            frames_played: AtomicU64::new(0),
+            paused: AtomicBool::new(false),
+            volume_bits: AtomicU32::new(1.0f32.to_bits()),
+            fade_bits: AtomicU32::new(1.0f32.to_bits()),
+            out_rate: 48_000,
+            out_channels: 1,
+            src_rate: AtomicU64::new(0),
+            src_channels: AtomicU64::new(0),
+            src_bits: AtomicU64::new(0),
+        }
+    }
+
+    fn chunk_peak(shared: &SharedQueue) -> f32 {
+        let mut chunk = vec![0.0f32; 512];
+        output_callback(&mut chunk, shared);
+        chunk.iter().map(|s| s.abs()).fold(0.0f32, f32::max)
+    }
+
+    #[test]
+    fn pause_and_resume_fade_instead_of_cutting() {
+        let shared = loud_queue();
+        // Full-scale DC in, full-scale out while playing.
+        assert!((chunk_peak(&shared) - 1.0).abs() < 1e-6);
+
+        // Pause: the output must decay through intermediate levels
+        // before reaching silence — never jump straight to zero.
+        shared.paused.store(true, Ordering::Relaxed);
+        let mut saw_intermediate = false;
+        for _ in 0..40 {
+            let peak = chunk_peak(&shared);
+            if peak > 0.0 && peak < 1.0 {
+                saw_intermediate = true;
+            }
+            if peak == 0.0 {
+                break;
+            }
+        }
+        assert!(saw_intermediate, "pause hard-cut instead of fading out");
+
+        // Fully faded pause holds silence without draining the queue.
+        let buffered = shared.buf.lock().unwrap().len();
+        assert_eq!(chunk_peak(&shared), 0.0);
+        assert_eq!(chunk_peak(&shared), 0.0);
+        assert_eq!(shared.buf.lock().unwrap().len(), buffered);
+        assert_eq!(
+            f32::from_bits(shared.fade_bits.load(Ordering::Relaxed)),
+            0.0
+        );
+
+        // Resume: the output ramps back up to full scale.
+        shared.paused.store(false, Ordering::Relaxed);
+        let mut saw_ramp = false;
+        for _ in 0..40 {
+            let peak = chunk_peak(&shared);
+            if peak > 0.0 && peak < 1.0 {
+                saw_ramp = true;
+            }
+            if (peak - 1.0).abs() < 1e-6 {
+                break;
+            }
+        }
+        assert!(saw_ramp, "resume punched in instead of fading");
+        assert!((chunk_peak(&shared) - 1.0).abs() < 1e-6);
+    }
 
     #[test]
     fn resampler_passthrough_at_same_rate() {

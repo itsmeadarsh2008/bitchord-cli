@@ -7,6 +7,7 @@ mod addons;
 mod app;
 mod art;
 mod library;
+mod mpris;
 mod mpv;
 mod player;
 mod ui;
@@ -152,8 +153,13 @@ fn run_loop(
     music_path: &PathBuf,
 ) -> anyhow::Result<()> {
     let mut prev_mode = app.mode;
+    // MPRIS (KDE Connect): no-op when no session bus is available.
+    app.mpris = crate::mpris::MprisHandle::start();
     loop {
         app.pump_events();
+        if app.poll_mpris() {
+            return Ok(());
+        }
         // Closing a popup must force a full redraw: the cells under it
         // that belong to the album art are marked Skip, so ratatui's
         // diff would otherwise never repaint them and the popup's
@@ -374,12 +380,84 @@ fn handle_key(app: &mut App, music_path: &PathBuf, code: KeyCode, mods: KeyModif
             Source::YouTube => app.reload_cache(),
             Source::Addon(_) => app.reload_addons(),
         },
+        KeyCode::Char('c') | KeyCode::Char('C') => app.cycle_view(),
         KeyCode::Esc => {
             if !app.search.is_empty() {
                 app.set_search(String::new());
+            } else {
+                // Back out of catalog drill-down / catalog view.
+                app.catalog_back();
             }
         }
         _ => {}
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::{KeyCode, KeyModifiers};
+    use std::io::Write as _;
+
+    fn silent_wav(dir: &std::path::Path, name: &str) -> PathBuf {
+        std::fs::create_dir_all(dir).unwrap();
+        let path = dir.join(name);
+        let rate = 8000u32;
+        let data_bytes = rate * 2;
+        let mut f = std::fs::File::create(&path).unwrap();
+        f.write_all(b"RIFF").unwrap();
+        f.write_all(&(36 + data_bytes).to_le_bytes()).unwrap();
+        f.write_all(b"WAVEfmt ").unwrap();
+        f.write_all(&16u32.to_le_bytes()).unwrap();
+        f.write_all(&1u16.to_le_bytes()).unwrap();
+        f.write_all(&1u16.to_le_bytes()).unwrap();
+        f.write_all(&rate.to_le_bytes()).unwrap();
+        f.write_all(&(rate * 2).to_le_bytes()).unwrap();
+        f.write_all(&2u16.to_le_bytes()).unwrap();
+        f.write_all(&16u16.to_le_bytes()).unwrap();
+        f.write_all(b"data").unwrap();
+        f.write_all(&data_bytes.to_le_bytes()).unwrap();
+        f.write_all(&vec![0u8; data_bytes as usize]).unwrap();
+        drop(f);
+        path
+    }
+
+    #[test]
+    fn keyboard_moves_selection_and_enter_plays() {
+        let dir = std::env::temp_dir().join("bitchord-test-keys");
+        let a = silent_wav(&dir, "a.wav");
+        let b = silent_wav(&dir, "b.wav");
+        let tracks = [a, b]
+            .iter()
+            .map(|p| crate::library::Track {
+                path: p.clone(),
+                title: p.file_stem().unwrap().to_string_lossy().into_owned(),
+                artist: String::new(),
+                album: String::new(),
+                duration_secs: Some(1.0),
+                source: crate::library::TrackSource::Local,
+                detail: String::new(),
+                art_url: String::new(),
+            })
+            .collect();
+        let mut app = App::new(tracks, dir.to_string_lossy().into_owned(), false, 1.0);
+        assert_eq!(app.visible_len(), 2, "fixture tracks not visible");
+
+        handle_key(&mut app, &dir, KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(app.selected, 1, "Down did not move selection");
+        handle_key(&mut app, &dir, KeyCode::Up, KeyModifiers::NONE);
+        assert_eq!(app.selected, 0, "Up did not move selection");
+        handle_key(&mut app, &dir, KeyCode::Char('j'), KeyModifiers::NONE);
+        assert_eq!(app.selected, 1, "j did not move selection");
+        handle_key(&mut app, &dir, KeyCode::Char('k'), KeyModifiers::NONE);
+        assert_eq!(app.selected, 0, "k did not move selection");
+
+        handle_key(&mut app, &dir, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(
+            app.current_track().is_some_and(|t| t.title == "a"),
+            "Enter did not start the selected track"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

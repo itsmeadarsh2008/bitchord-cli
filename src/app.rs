@@ -111,6 +111,93 @@ impl GroupMode {
     }
 }
 
+/// Library presentation: plain track list, or a catalog of albums /
+/// artists to browse (drill-down filters the track list).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LibView {
+    #[default]
+    Tracks,
+    Albums,
+    Artists,
+}
+
+impl LibView {
+    pub fn cycle(self) -> Self {
+        match self {
+            LibView::Tracks => LibView::Albums,
+            LibView::Albums => LibView::Artists,
+            LibView::Artists => LibView::Tracks,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            LibView::Tracks => "tracks",
+            LibView::Albums => "albums",
+            LibView::Artists => "artists",
+        }
+    }
+}
+
+/// One level of catalog drill-down. Keys are lowercased
+/// [`artist_key`]/[`album_key`] values; display names ride along for
+/// headings/messages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Drill {
+    /// Tracks of one album. `from_artists`: back returns to that
+    /// artist's album list instead of the top-level albums.
+    Album {
+        artist: String,
+        album: String,
+        from_artists: bool,
+    },
+    /// Albums of one artist.
+    ArtistAlbums { key: String, artist: String },
+}
+
+/// Which catalog listing is on screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CatalogKind {
+    Albums,
+    Artists,
+}
+
+/// One row in a catalog listing (an album or an artist).
+#[derive(Debug, Clone)]
+pub struct CatalogEntry {
+    /// Album name, or artist name.
+    pub title: String,
+    /// Artist (albums) or "{n} album(s)" (artists).
+    pub subtitle: String,
+    /// Drill key: "{artist_lower}\u{1f}{album_lower}" for albums,
+    /// artist_lower for artists.
+    pub key: String,
+    /// Indices into the active source list.
+    pub track_indices: Vec<usize>,
+    pub total_secs: f64,
+    pub unknown_dur: bool,
+    pub contains_current: bool,
+    pub fav_count: usize,
+}
+
+/// Artist display key ("Unknown artist" when untagged).
+pub fn artist_key(track: &Track) -> String {
+    if track.artist.trim().is_empty() {
+        "Unknown artist".to_string()
+    } else {
+        track.artist.clone()
+    }
+}
+
+/// Album display key ("Unknown album" when untagged).
+pub fn album_key(track: &Track) -> String {
+    if track.album.trim().is_empty() {
+        "Unknown album".to_string()
+    } else {
+        track.album.clone()
+    }
+}
+
 /// Stable identity of a track across sources (for favorites).
 pub fn track_key(track: &Track) -> String {
     match &track.source {
@@ -201,6 +288,12 @@ pub struct App {
     pub sort_desc: bool,
     /// Display grouping of the visible rows (`v`).
     pub group_mode: GroupMode,
+    /// Library presentation (`c` cycles): tracks / albums / artists.
+    pub view: LibView,
+    /// Catalog drill-down level, when inside an album/artist.
+    pub drill: Option<Drill>,
+    /// Highlighted catalog entry (albums/artists listings).
+    pub catalog_selected: usize,
     /// Favorited track keys (`l` toggles, `L` filters to them only).
     pub favorites: std::collections::HashSet<String>,
     /// Show only favorited tracks.
@@ -268,6 +361,12 @@ pub struct App {
     /// Hand-encoded Sixel image (used when the picker selects Sixel):
     /// our own crop+encode avoids ratatui-image's cursor-drifting clear.
     pub art_sixel: Option<(ArtKey, Option<crate::art::SixelImage>)>,
+    /// Live protocols for visible list thumbnails (Kitty/iTerm2 path),
+    /// keyed like [`ArtKey`]. Pruned to the viewport every frame; Kitty
+    /// placements vanish once their placeholder cells are overwritten.
+    pub thumb_protocols: std::collections::HashMap<ArtKey, StatefulProtocol>,
+    /// Hand-encoded Sixel thumbnails, same keys (Sixel picker).
+    pub thumb_sixels: std::collections::HashMap<ArtKey, Option<crate::art::SixelImage>>,
     /// Desired art key seen at a new size, with when it first appeared:
     /// rebuilds wait for the size to settle (150 ms) during resizes.
     pub art_pending: Option<(ArtKey, std::time::Instant)>,
@@ -283,6 +382,9 @@ pub struct App {
     /// Set during draw when a stale Kitty image must be deleted; the
     /// terminal loop flushes the delete sequence after the frame.
     pub kitty_clear_pending: bool,
+    /// MPRIS bus handle (KDE Connect, media keys). `None` when no
+    /// session bus is available; everything else runs unchanged.
+    pub mpris: Option<crate::mpris::MprisHandle>,
     /// In-flight metadata backfill for cached tracks lacking sidecars.
     meta_fill: Option<mpsc::Receiver<Vec<(String, ytmusic::YtMeta)>>>,
     meta_fill_started: bool,
@@ -441,6 +543,9 @@ impl App {
             sort_mode: SortMode::default(),
             sort_desc: false,
             group_mode: GroupMode::default(),
+            view: LibView::default(),
+            drill: None,
+            catalog_selected: 0,
             favorites: load_favorites(),
             fav_only: false,
             lib_area: None,
@@ -472,6 +577,8 @@ impl App {
             picker: None,
             art_protocol: None,
             art_sixel: None,
+            thumb_protocols: std::collections::HashMap::new(),
+            thumb_sixels: std::collections::HashMap::new(),
             art_pending: None,
             resolver_tx: None,
             preload_candidate: None,
@@ -479,6 +586,7 @@ impl App {
             next_preload_for: None,
             resolving: None,
             kitty_clear_pending: false,
+            mpris: None,
             meta_fill: None,
             meta_fill_started: false,
             download_track: None,
@@ -750,12 +858,21 @@ impl App {
         self.visible.len()
     }
 
+    /// Track by index into the active source list (catalog art).
+    pub fn track_at(&self, idx: usize) -> Option<&Track> {
+        self.active_list().get(idx)
+    }
+
     /// Track index (into the active list) behind visible row `row`.
     pub fn track_index_at(&self, row: usize) -> Option<usize> {
         self.visible.get(row).copied()
     }
 
     pub fn move_up(&mut self, n: usize) {
+        if self.catalog_level().is_some() {
+            self.catalog_selected = self.catalog_selected.saturating_sub(n);
+            return;
+        }
         if self.visible.is_empty() {
             return;
         }
@@ -763,6 +880,13 @@ impl App {
     }
 
     pub fn move_down(&mut self, n: usize) {
+        if self.catalog_level().is_some() {
+            let len = self.catalog_entries().len();
+            if len > 0 {
+                self.catalog_selected = (self.catalog_selected + n).min(len - 1);
+            }
+            return;
+        }
         if self.visible.is_empty() {
             return;
         }
@@ -770,10 +894,22 @@ impl App {
     }
 
     pub fn move_top(&mut self) {
+        if self.catalog_level().is_some() {
+            self.catalog_selected = 0;
+            return;
+        }
         self.selected = 0;
     }
 
     pub fn move_bottom(&mut self) {
+        if self.catalog_level().is_some() {
+            self.clamp_catalog();
+            let len = self.catalog_entries().len();
+            if len > 0 {
+                self.catalog_selected = len - 1;
+            }
+            return;
+        }
         if !self.visible.is_empty() {
             self.selected = self.visible.len() - 1;
         }
@@ -805,6 +941,19 @@ impl App {
             || track.file_name().to_lowercase().contains(q)
     }
 
+    /// Drill-down predicate: does this track belong to the catalog
+    /// level currently drilled into?
+    fn drill_matches(&self, track: &Track) -> bool {
+        match &self.drill {
+            None => true,
+            Some(Drill::Album { artist, album, .. }) => {
+                artist_key(track).to_lowercase() == *artist
+                    && album_key(track).to_lowercase() == *album
+            }
+            Some(Drill::ArtistAlbums { key, .. }) => artist_key(track).to_lowercase() == *key,
+        }
+    }
+
     fn apply_filter(&mut self) {
         let q = self.search.to_lowercase();
         // Copy the (usually short) query-driven projection without holding a
@@ -816,6 +965,7 @@ impl App {
                 .filter(|(_, t)| {
                     (q.is_empty() || Self::matches(t, &q))
                         && (!self.fav_only || self.favorites.contains(&track_key(t)))
+                        && self.drill_matches(t)
                 })
                 .map(|(i, _)| i)
                 .collect()
@@ -971,6 +1121,12 @@ impl App {
     /// Move the highlight onto the playing track (`t`), when it is in
     /// the current view.
     pub fn jump_to_current(&mut self) {
+        if self.catalog_level().is_some() {
+            self.view = LibView::Tracks;
+            self.drill = None;
+            self.catalog_selected = 0;
+            self.apply_filter();
+        }
         match self.highlight_index() {
             Some(i) => {
                 self.selected = i;
@@ -997,20 +1153,8 @@ impl App {
     /// Empty for the flat view.
     pub fn group_key(&self, track: &Track) -> String {
         match self.group_mode {
-            GroupMode::Artist => {
-                if track.artist.trim().is_empty() {
-                    "Unknown artist".to_string()
-                } else {
-                    track.artist.clone()
-                }
-            }
-            GroupMode::Album => {
-                if track.album.trim().is_empty() {
-                    "Unknown album".to_string()
-                } else {
-                    track.album.clone()
-                }
-            }
+            GroupMode::Artist => artist_key(track),
+            GroupMode::Album => album_key(track),
             GroupMode::Flat => String::new(),
         }
     }
@@ -1061,6 +1205,263 @@ impl App {
         true
     }
 
+    // -- catalog (albums / artists browse) -------------------------------
+
+    /// Which catalog listing is showing, if any (track levels and
+    /// the plain track view return `None`).
+    pub fn catalog_level(&self) -> Option<CatalogKind> {
+        match (&self.view, &self.drill) {
+            (_, Some(Drill::ArtistAlbums { .. })) => Some(CatalogKind::Albums),
+            (LibView::Albums, None) => Some(CatalogKind::Albums),
+            (LibView::Artists, None) => Some(CatalogKind::Artists),
+            _ => None,
+        }
+    }
+
+    /// Entries of the current catalog listing, grouped from the
+    /// active source's tracks (search names filter entries,
+    /// favorites-only narrows to their tracks), ordered by the
+    /// current sort mode.
+    pub fn catalog_entries(&self) -> Vec<CatalogEntry> {
+        let Some(kind) = self.catalog_level() else {
+            return Vec::new();
+        };
+        let list = self.active_list();
+        let q = self.search.to_lowercase();
+        let mut order: Vec<CatalogEntry> = Vec::new();
+        let mut pos: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        for (i, t) in list.iter().enumerate() {
+            if self.fav_only && !self.favorites.contains(&track_key(t)) {
+                continue;
+            }
+            if let Some(Drill::ArtistAlbums { key, .. }) = &self.drill {
+                if artist_key(t).to_lowercase() != *key {
+                    continue;
+                }
+            }
+            let (key, title, subtitle) = match kind {
+                CatalogKind::Albums => {
+                    let a = artist_key(t);
+                    let al = album_key(t);
+                    (
+                        format!("{}\u{1f}{}", a.to_lowercase(), al.to_lowercase()),
+                        al,
+                        a,
+                    )
+                }
+                CatalogKind::Artists => {
+                    let a = artist_key(t);
+                    (a.to_lowercase(), a, String::new())
+                }
+            };
+            let idx = match pos.get(&key) {
+                Some(&p) => p,
+                None => {
+                    pos.insert(key.clone(), order.len());
+                    order.push(CatalogEntry {
+                        title,
+                        subtitle,
+                        key,
+                        track_indices: Vec::new(),
+                        total_secs: 0.0,
+                        unknown_dur: false,
+                        contains_current: false,
+                        fav_count: 0,
+                    });
+                    order.len() - 1
+                }
+            };
+            let e = &mut order[idx];
+            e.track_indices.push(i);
+            match t.duration_secs {
+                Some(d) if d.is_finite() && d >= 0.0 => e.total_secs += d,
+                _ => e.unknown_dur = true,
+            }
+            if self.current_is(t) {
+                e.contains_current = true;
+            }
+            if self.favorites.contains(&track_key(t)) {
+                e.fav_count += 1;
+            }
+        }
+        if kind == CatalogKind::Artists {
+            for e in &mut order {
+                let mut albums = std::collections::HashSet::new();
+                for &i in &e.track_indices {
+                    if let Some(t) = list.get(i) {
+                        albums.insert(album_key(t).to_lowercase());
+                    }
+                }
+                e.subtitle = if albums.len() == 1 {
+                    "1 album".to_string()
+                } else {
+                    format!("{} albums", albums.len())
+                };
+            }
+        }
+        if !q.is_empty() {
+            order.retain(|e| {
+                e.title.to_lowercase().contains(&q) || e.subtitle.to_lowercase().contains(&q)
+            });
+        }
+        let mode = self.sort_mode;
+        let desc = self.sort_desc;
+        order.sort_by(|a, b| Self::catalog_cmp(a, b, kind, mode, desc));
+        order
+    }
+
+    fn catalog_cmp(
+        a: &CatalogEntry,
+        b: &CatalogEntry,
+        kind: CatalogKind,
+        mode: SortMode,
+        desc: bool,
+    ) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        let by_title = || {
+            a.title
+                .to_lowercase()
+                .cmp(&b.title.to_lowercase())
+                .then_with(|| a.subtitle.to_lowercase().cmp(&b.subtitle.to_lowercase()))
+        };
+        let mut cmp = match mode {
+            SortMode::Source => Ordering::Equal,
+            SortMode::Duration => match (a.unknown_dur, b.unknown_dur) {
+                (false, true) => Ordering::Less,
+                (true, false) => Ordering::Greater,
+                (true, true) => by_title(),
+                (false, false) => a
+                    .total_secs
+                    .partial_cmp(&b.total_secs)
+                    .unwrap_or(Ordering::Equal)
+                    .then_with(by_title),
+            },
+            SortMode::Artist if kind == CatalogKind::Albums => a
+                .subtitle
+                .to_lowercase()
+                .cmp(&b.subtitle.to_lowercase())
+                .then_with(by_title),
+            _ => by_title(),
+        };
+        if desc {
+            if !(mode == SortMode::Duration && (a.unknown_dur || b.unknown_dur)) {
+                cmp = cmp.reverse();
+            }
+        }
+        cmp
+    }
+
+    fn clamp_catalog(&mut self) {
+        let len = self.catalog_entries().len();
+        if self.catalog_selected >= len {
+            self.catalog_selected = len.saturating_sub(1);
+        }
+    }
+
+    /// Cycle the library presentation (`c`): tracks → albums → artists.
+    pub fn cycle_view(&mut self) {
+        self.drill = None;
+        self.view = self.view.cycle();
+        self.catalog_selected = 0;
+        self.apply_filter();
+        self.message = Some(format!("view: {}", self.view.label()));
+    }
+
+    /// Back one catalog level (Esc). Returns false at the top track
+    /// view, where Esc keeps its filter-clearing meaning.
+    pub fn catalog_back(&mut self) -> bool {
+        match self.drill.take() {
+            Some(Drill::Album {
+                artist,
+                from_artists: true,
+                ..
+            }) => {
+                let display = self
+                    .visible_tracks()
+                    .first()
+                    .map(|t| artist_key(t))
+                    .unwrap_or_else(|| artist.clone());
+                self.drill = Some(Drill::ArtistAlbums {
+                    key: artist,
+                    artist: display,
+                });
+            }
+            Some(Drill::Album { .. } | Drill::ArtistAlbums { .. }) => {}
+            None => {
+                if self.view != LibView::Tracks {
+                    self.view = LibView::Tracks;
+                    self.catalog_selected = 0;
+                    self.apply_filter();
+                    return true;
+                }
+                return false;
+            }
+        }
+        self.catalog_selected = 0;
+        self.apply_filter();
+        true
+    }
+
+    /// Open the highlighted catalog entry (album → its tracks,
+    /// artist → their albums).
+    pub fn activate_catalog(&mut self) {
+        let Some(kind) = self.catalog_level() else {
+            return;
+        };
+        let entries = self.catalog_entries();
+        let Some(entry) = entries.get(self.catalog_selected).cloned() else {
+            return;
+        };
+        match kind {
+            CatalogKind::Albums => {
+                let from_artists = matches!(self.drill, Some(Drill::ArtistAlbums { .. }));
+                let mut parts = entry.key.splitn(2, '\u{1f}');
+                let (Some(a), Some(b)) = (parts.next(), parts.next()) else {
+                    return;
+                };
+                self.drill = Some(Drill::Album {
+                    artist: a.to_string(),
+                    album: b.to_string(),
+                    from_artists,
+                });
+                let n = entry.track_indices.len();
+                self.message = Some(format!(
+                    "{} — {} · {}",
+                    entry.subtitle,
+                    entry.title,
+                    if n == 1 {
+                        "1 track".to_string()
+                    } else {
+                        format!("{n} tracks")
+                    }
+                ));
+            }
+            CatalogKind::Artists => {
+                self.drill = Some(Drill::ArtistAlbums {
+                    key: entry.key.clone(),
+                    artist: entry.title.clone(),
+                });
+                self.message = Some(format!("{} — {}", entry.title, entry.subtitle));
+            }
+        }
+        self.catalog_selected = 0;
+        self.selected = 0;
+        self.apply_filter();
+    }
+
+    /// Title of the track `next()` would play, for the side panel.
+    pub fn up_next_title(&self) -> Option<String> {
+        let (src, idx) = self.current?;
+        if src != self.source {
+            return None;
+        }
+        let cur = self.source_list(src).get(idx)?;
+        if !self.current_is(cur) {
+            return None;
+        }
+        self.active_list().get(idx + 1).map(|t| t.title.clone())
+    }
+
     /// Mouse click on the library list (screen coordinates): selects the
     /// row; a second click on the same row within 500 ms plays it.
     pub fn mouse_select(&mut self, col: u16, row: u16) {
@@ -1078,6 +1479,18 @@ impl App {
         let now = Instant::now();
         let double = matches!(self.last_click, Some((t, c, r))
             if c == col && r == row && now.duration_since(t) < std::time::Duration::from_millis(500));
+        if self.catalog_level().is_some() {
+            // lib_rows holds catalog entry indices in catalog levels;
+            // a double-click opens the entry instead of playing.
+            self.catalog_selected = vidx;
+            if double {
+                self.last_click = None;
+                self.activate_catalog();
+            } else {
+                self.last_click = Some((now, col, row));
+            }
+            return;
+        }
         self.selected = vidx;
         if double {
             self.last_click = None;
@@ -1094,6 +1507,10 @@ impl App {
     /// have replaced the list under the same index), Enter toggles
     /// pause instead of restarting it.
     pub fn play_selected(&mut self) {
+        if self.catalog_level().is_some() {
+            self.activate_catalog();
+            return;
+        }
         let Some(idx) = self.track_index_at(self.selected) else {
             return;
         };
@@ -2182,6 +2599,101 @@ mod tests {
         // Click outside the list: no-op.
         app.mouse_select(5, 20);
         assert_eq!(app.selected, 1);
+    }
+
+    fn catalog_app() -> App {
+        let mk = |name: &str, artist: &str, album: &str, dur: Option<f64>| {
+            let mut t = test_track(name, dur);
+            t.artist = artist.to_string();
+            t.album = album.to_string();
+            t
+        };
+        let tracks = vec![
+            mk("one", "Alpha Artist", "Fruits", Some(60.0)),
+            mk("two", "Alpha Artist", "Fruits", Some(120.0)),
+            mk("three", "Beta Band", "Zoo", Some(180.0)),
+            mk("four", "Beta Band", "Zoo", None),
+            mk("five", "", "", Some(30.0)),
+        ];
+        App::new(tracks, "/music".to_string(), false, 0.8)
+    }
+
+    #[test]
+    fn catalog_entries_group_albums_and_artists() {
+        let mut app = catalog_app();
+        app.view = LibView::Albums;
+        let albums = app.catalog_entries();
+        assert_eq!(albums.len(), 3);
+        assert_eq!(albums[0].title, "Fruits");
+        assert_eq!(albums[0].subtitle, "Alpha Artist");
+        assert_eq!(albums[0].track_indices.len(), 2);
+        assert_eq!(albums[0].total_secs, 180.0);
+        assert_eq!(albums[1].title, "Zoo");
+        assert_eq!(albums[2].title, "Unknown album");
+        assert_eq!(albums[2].subtitle, "Unknown artist");
+
+        // Playing a track marks its album entry.
+        app.play_at(Source::Local, 2); // three (Beta/Zoo)
+        let albums = app.catalog_entries();
+        assert!(albums[1].contains_current);
+        assert!(!albums[0].contains_current);
+
+        app.view = LibView::Artists;
+        let artists = app.catalog_entries();
+        assert_eq!(artists.len(), 3);
+        assert_eq!(artists[0].title, "Alpha Artist");
+        assert_eq!(artists[0].subtitle, "1 album");
+        assert_eq!(artists[2].title, "Unknown artist");
+        assert_eq!(artists[2].track_indices.len(), 1);
+    }
+
+    #[test]
+    fn catalog_drill_down_and_back() {
+        let mut app = catalog_app();
+        app.cycle_view(); // Tracks -> Albums
+        assert_eq!(app.view, LibView::Albums);
+        assert_eq!(app.visible_len(), 5);
+
+        // Open Beta/Zoo (second entry in source order).
+        app.catalog_selected = 1;
+        app.play_selected(); // catalog: activates, does not play
+        assert!(app.drill.is_some());
+        assert_eq!(app.catalog_level(), None, "inside album: track list");
+        assert_eq!(app.visible_len(), 2);
+        assert_eq!(app.visible_tracks()[0].title, "three");
+
+        assert!(app.catalog_back());
+        assert_eq!(app.view, LibView::Albums);
+        assert_eq!(app.catalog_level(), Some(CatalogKind::Albums));
+
+        // Artists -> Beta Band -> Zoo -> tracks, then back twice.
+        app.cycle_view(); // -> Artists
+        app.catalog_selected = 1; // Beta Band
+        app.activate_catalog();
+        assert_eq!(app.catalog_level(), Some(CatalogKind::Albums));
+        assert_eq!(app.catalog_entries().len(), 1);
+        app.activate_catalog(); // Zoo
+        assert_eq!(app.visible_len(), 2);
+        assert!(app.catalog_back()); // back to Beta's albums
+        assert_eq!(app.catalog_level(), Some(CatalogKind::Albums));
+        assert!(app.catalog_back()); // back to Artists
+        assert_eq!(app.view, LibView::Artists);
+        assert!(app.catalog_back()); // back to Tracks
+        assert_eq!(app.view, LibView::Tracks);
+        assert!(!app.catalog_back(), "top level: Esc free again");
+    }
+
+    #[test]
+    fn catalog_movement_uses_entry_selection() {
+        let mut app = catalog_app();
+        app.view = LibView::Albums;
+        app.move_down(1);
+        assert_eq!(app.catalog_selected, 1);
+        assert_eq!(app.selected, 0, "track selection untouched in catalog");
+        app.move_bottom();
+        assert_eq!(app.catalog_selected, 2);
+        app.move_up(99);
+        assert_eq!(app.catalog_selected, 0);
     }
 
     #[test]

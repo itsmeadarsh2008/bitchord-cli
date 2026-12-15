@@ -6,23 +6,31 @@
 //! container restrictions, no throttled-format whack-a-mole.
 //!
 //! One worker thread owns the socket: it forwards [`MpvCmd`]s and polls
-//! `time-pos` / `duration` / `eof-reached` / `pause` every 250 ms, mirroring
-//! them into shared atomics. Track end and fatal errors travel over the same
-//! event channel the Symphonia decoder uses, so the app pumps one queue.
+//! `time-pos` / `duration` / `eof-reached` / `pause` every 100 ms, mirroring
+//! them into shared atomics. Between polls the UI interpolates the last
+//! position with the wall clock (pausing the extrapolation when mpv stalls),
+//! so the player bar glides instead of stepping four times a second. Seeks
+//! update the clock optimistically for the same reason. Track end and fatal
+//! errors travel over the same event channel the Symphonia decoder uses, so
+//! the app pumps one queue.
 //!
 //! The binary is `mpv` on `PATH`, overridable with `MPV_BIN` (tests inject
 //! a fake that speaks just enough IPC).
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 
-/// Poll interval for position/end state.
-const POLL_INTERVAL: Duration = Duration::from_millis(250);
+/// Poll interval for position/end state. The UI interpolates between
+/// polls, so this only bounds how stale a correction can be.
+const POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// Most wall-clock time the UI adds past the last mpv poll. Two poll
+/// intervals of slack, capped so a stalled stream can't run away.
+const POS_INTERP_CAP: f64 = 0.5;
 /// Give mpv this long to bind its IPC socket.
 const CONNECT_RETRIES: usize = 30;
 const CONNECT_GAP: Duration = Duration::from_millis(100);
@@ -52,6 +60,10 @@ pub enum MpvEvent {
 pub struct MpvShared {
     /// Last known position, milliseconds. `u64::MAX` = unknown yet.
     pos_ms: AtomicU64,
+    /// Wall-clock instant the position above was observed. The UI adds
+    /// the time since this moment (while playing) for a smooth bar;
+    /// `None` means "don't extrapolate yet".
+    pos_at: std::sync::Mutex<Option<Instant>>,
     /// Last known duration, milliseconds.
     dur_ms: AtomicU64,
     has_dur: AtomicBool,
@@ -76,12 +88,16 @@ pub struct MpvShared {
     codec: std::sync::Mutex<String>,
     /// Active audio output driver name (mpv `ao` property).
     ao_name: std::sync::Mutex<String>,
+    /// Last requested volume (0.0–1.0 f32 bits), so pause fades know
+    /// where to return to.
+    volume_bits: AtomicU32,
 }
 
 impl MpvShared {
     fn new() -> Self {
         Self {
             pos_ms: AtomicU64::new(u64::MAX),
+            pos_at: std::sync::Mutex::new(None),
             dur_ms: AtomicU64::new(0),
             has_dur: AtomicBool::new(false),
             paused: AtomicBool::new(false),
@@ -95,7 +111,18 @@ impl MpvShared {
             sample_format: std::sync::Mutex::new(String::new()),
             codec: std::sync::Mutex::new(String::new()),
             ao_name: std::sync::Mutex::new(String::new()),
+            volume_bits: AtomicU32::new(1.0f32.to_bits()),
         }
+    }
+
+    /// Last requested output volume (0.0–1.0).
+    pub fn volume(&self) -> f32 {
+        f32::from_bits(self.volume_bits.load(Ordering::Relaxed))
+    }
+
+    fn set_volume(&self, v: f32) {
+        self.volume_bits
+            .store(v.clamp(0.0, 1.5).to_bits(), Ordering::Relaxed);
     }
 
     pub fn rate_hz(&self) -> u64 {
@@ -156,10 +183,70 @@ impl MpvShared {
     }
 
     pub fn position_secs(&self) -> f64 {
-        match self.pos_ms.load(Ordering::Relaxed) {
-            u64::MAX => 0.0,
+        let base = match self.pos_ms.load(Ordering::Relaxed) {
+            u64::MAX => return 0.0,
             ms => ms as f64 / 1000.0,
+        };
+        if self.paused.load(Ordering::Relaxed) {
+            return base;
         }
+        // Interpolate between the worker's 100 ms polls: the position
+        // clock moves with the wall clock, not in visible steps. The
+        // worker stops refreshing `pos_at` while the stream stalls, so
+        // the cap freezes the bar instead of letting it drift ahead.
+        let elapsed = self
+            .pos_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .map(|t| t.elapsed().as_secs_f64())
+            .unwrap_or(0.0)
+            .min(POS_INTERP_CAP);
+        let mut pos = base + elapsed;
+        if self.has_dur.load(Ordering::Relaxed) {
+            let dur = self.dur_ms.load(Ordering::Relaxed) as f64 / 1000.0;
+            if dur > 0.0 {
+                pos = pos.min(dur);
+            }
+        }
+        pos
+    }
+
+    /// Record a polled position. Interpolation restarts only when the
+    /// media clock actually moved: during a cache stall mpv repeats the
+    /// same time-pos, so the wall-clock elapsed keeps growing and the
+    /// cap freezes the bar rather than drifting ahead.
+    fn observe_position(&self, secs: f64) {
+        let new_ms = (secs.max(0.0) * 1000.0) as u64;
+        let old_ms = self.pos_ms.swap(new_ms, Ordering::Relaxed);
+        if old_ms == u64::MAX || new_ms != old_ms {
+            *self.pos_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        }
+    }
+
+    /// Record an optimistic position (seek target) and restart
+    /// interpolation from it.
+    fn set_position(&self, secs: f64) {
+        self.pos_ms
+            .store((secs.max(0.0) * 1000.0) as u64, Ordering::Relaxed);
+        *self.pos_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+    }
+
+    /// Clear the clock until mpv reports a position for the next load.
+    fn reset_position(&self) {
+        self.pos_ms.store(0, Ordering::Relaxed);
+        *self.pos_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Freeze the clock at its current value (pause); `unfreeze` restarts
+    /// interpolation from the observed base without counting paused time.
+    fn freeze_position(&self) {
+        let pos = self.position_secs();
+        self.pos_ms.store((pos * 1000.0) as u64, Ordering::Relaxed);
+        *self.pos_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn unfreeze_position(&self) {
+        *self.pos_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
     }
 
     #[allow(dead_code)]
@@ -236,7 +323,25 @@ impl MpvHandle {
             "--no-config",
         ])
         .arg(format!("--input-ipc-server={}", sock_path.display()))
-        .arg(format!("--log-file={}", log_path.display()));
+        .arg(format!("--log-file={}", log_path.display()))
+        // A device buffer a little deeper than mpv's 0.2 s default:
+        // scheduler hiccups on a busy desktop are absorbed instead of
+        // underrunning into a click or a gap.
+        .arg("--audio-buffer=0.4");
+        if url.starts_with("http://") || url.starts_with("https://") {
+            // Network streams: keep a generous read-ahead so a slow
+            // patch at the CDN doesn't stop the music, plus a back
+            // cache so seeking backwards is instant. mpv starts as
+            // soon as the first samples arrive — this bounds the
+            // buffer, it does not wait for it to fill.
+            cmd.args([
+                "--cache=yes",
+                "--cache-secs=120",
+                "--demuxer-readahead-secs=120",
+                "--demuxer-max-bytes=128MiB",
+                "--demuxer-max-back-bytes=32MiB",
+            ]);
+        }
         if bit_perfect_enabled() {
             // Exclusive audio path at unity gain: samples reach the
             // device untouched. Opt-in because exclusive mode fails on
@@ -428,18 +533,49 @@ fn worker_loop(
                     started = false;
                     expecting = true;
                     idle_streak = 0;
-                    shared.pos_ms.store(0, Ordering::Relaxed);
+                    shared.reset_position();
                     shared.has_dur.store(false, Ordering::Relaxed);
                     shared.set_paused(false);
                     shared.reset_stream_params();
                 }
                 MpvCmd::TogglePause => {
                     let p = !shared.paused.load(Ordering::Relaxed);
-                    send_cmd(
-                        &mut writer,
-                        &mut request_id,
-                        &["set_property", "pause", if p { "yes" } else { "no" }],
-                    );
+                    if p {
+                        // Fade out so pausing never hard-cuts, then pause
+                        // and restore the level for resume.
+                        let vol = shared.volume();
+                        fade_mpv_volume(&mut writer, &mut request_id, vol, 0.0);
+                        shared.freeze_position();
+                        send_cmd(
+                            &mut writer,
+                            &mut request_id,
+                            &["set_property", "pause", "yes"],
+                        );
+                        send_cmd(
+                            &mut writer,
+                            &mut request_id,
+                            &[
+                                "set_property",
+                                "volume",
+                                &((vol * 100.0).clamp(0.0, 100.0).round() as i64).to_string(),
+                            ],
+                        );
+                    } else {
+                        // Resume silently, then fade back up to the level.
+                        let vol = shared.volume();
+                        send_cmd(
+                            &mut writer,
+                            &mut request_id,
+                            &["set_property", "volume", "0"],
+                        );
+                        send_cmd(
+                            &mut writer,
+                            &mut request_id,
+                            &["set_property", "pause", "no"],
+                        );
+                        shared.unfreeze_position();
+                        fade_mpv_volume(&mut writer, &mut request_id, 0.0, vol);
+                    }
                     // Mirror immediately so the UI flips this tick; the
                     // poll below keeps it honest if mpv disagrees.
                     shared.set_paused(p);
@@ -450,6 +586,10 @@ fn worker_loop(
                         &mut request_id,
                         &["seek", &d.to_string(), "relative"],
                     );
+                    // Move the clock with the seek so the bar follows
+                    // the keypress/drag immediately; the next poll
+                    // corrects any clamping.
+                    shared.set_position((shared.position_secs() + d).max(0.0));
                 }
                 MpvCmd::SeekTo(t) => {
                     send_cmd(
@@ -457,8 +597,10 @@ fn worker_loop(
                         &mut request_id,
                         &["seek", &t.to_string(), "absolute"],
                     );
+                    shared.set_position(t);
                 }
                 MpvCmd::SetVolume(v) => {
+                    shared.set_volume(v);
                     let pct = (v * 100.0).clamp(0.0, 100.0).round() as i64;
                     send_cmd(
                         &mut writer,
@@ -532,9 +674,7 @@ fn worker_loop(
             if let Some(v) = got[0].take() {
                 if let Some(pos) = v.get("data").and_then(|d| d.as_f64()) {
                     if pos.is_finite() && pos >= 0.0 {
-                        shared
-                            .pos_ms
-                            .store((pos * 1000.0) as u64, Ordering::Relaxed);
+                        shared.observe_position(pos);
                         started = true;
                     }
                 }
@@ -676,6 +816,22 @@ fn send_cmd(writer: &mut UnixStream, next_id: &mut u64, args: &[&str]) -> u64 {
     let msg = serde_json::json!({ "command": args, "request_id": id });
     let _ = writer.write_all(format!("{msg}\n").as_bytes());
     id
+}
+
+/// Ramp mpv's device volume from `from` to `to` in small steps so a
+/// pause, resume or teardown never hard-cuts mid-waveform (~60 ms).
+fn fade_mpv_volume(writer: &mut UnixStream, next_id: &mut u64, from: f32, to: f32) {
+    const STEPS: i32 = 6;
+    for i in 1..=STEPS {
+        let v = from + (to - from) * (i as f32 / STEPS as f32);
+        let pct = (v * 100.0).clamp(0.0, 100.0).round() as i64;
+        send_cmd(
+            writer,
+            next_id,
+            &["set_property", "volume", &pct.to_string()],
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
 }
 
 fn send_query(writer: &mut UnixStream, next_id: &mut u64, prop: &str) -> u64 {
@@ -1224,6 +1380,113 @@ for raw in f:
         assert!(
             args.contains("--volume-max=100"),
             "volume cap missing:\n{args}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The bar must glide between 100 ms polls, stop at the playhead,
+    /// freeze while a cache stall repeats the same time-pos, and jump
+    /// immediately on a seek.
+    #[test]
+    fn position_interpolates_and_freezes_while_stalled() {
+        let shared = MpvShared::new();
+        assert_eq!(shared.position_secs(), 0.0);
+        shared.observe_position(10.0);
+        std::thread::sleep(Duration::from_millis(60));
+        let smooth = shared.position_secs();
+        assert!(
+            smooth > 10.02 && smooth < 10.5,
+            "position did not interpolate: {smooth}"
+        );
+        // A repeated timestamp means the demuxer stalled; interpolation
+        // must not restart from it and drift ahead of the media clock.
+        shared.observe_position(10.0);
+        std::thread::sleep(Duration::from_millis(40));
+        let stalled = shared.position_secs();
+        assert!(
+            stalled >= smooth && stalled <= 10.0 + POS_INTERP_CAP,
+            "stall drifted: {smooth} -> {stalled}"
+        );
+        // Pause freezes the clock; seeking moves it optimistically.
+        shared.freeze_position();
+        shared.set_paused(true);
+        let frozen = shared.position_secs();
+        std::thread::sleep(Duration::from_millis(40));
+        assert!((shared.position_secs() - frozen).abs() < 1e-9);
+        shared.set_paused(false);
+        shared.set_position(30.0);
+        assert!(
+            (shared.position_secs() - 30.0).abs() < 0.05,
+            "seek clock did not move: {}",
+            shared.position_secs()
+        );
+        // Never report past the known duration.
+        shared.dur_ms.store(30_040, Ordering::Relaxed);
+        shared.has_dur.store(true, Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(shared.position_secs() <= 30.04 + 1e-9);
+    }
+
+    /// Network playback gets a generous read-ahead cache; local files
+    /// (bit-perfect path) skip it. Both get the deeper audio buffer.
+    #[test]
+    fn network_streams_get_readahead_cache() {
+        use std::os::unix::fs::PermissionsExt;
+        let _guard = mpv_guard();
+        let dir = std::env::temp_dir().join("bitchord-test-mpv-cache-args");
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("fake-cache-args");
+        std::fs::write(&fake, NEVER_LOADS).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::env::set_var("MPV_BIN", &fake);
+        let arglog = dir.join("argv.txt");
+        std::env::set_var("MPV_ARGLOG", &arglog);
+
+        let read_args = || {
+            let mut args = String::new();
+            for _ in 0..50 {
+                if let Ok(text) = std::fs::read_to_string(&arglog) {
+                    if !text.trim().is_empty() {
+                        args = text;
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            args
+        };
+
+        let (mut handle, _rx) =
+            MpvHandle::spawn("https://example.invalid/x", dir.join("net.sock")).expect("spawn");
+        let net = read_args();
+        handle.kill();
+        assert!(
+            net.contains("--cache=yes") && net.contains("--cache-secs=120"),
+            "network stream lacks read-ahead cache:\n{net}"
+        );
+        assert!(
+            net.contains("--demuxer-max-bytes=128MiB"),
+            "network stream lacks a bounded cache:\n{net}"
+        );
+        assert!(
+            net.contains("--audio-buffer=0.4"),
+            "audio output buffer missing:\n{net}"
+        );
+
+        std::fs::remove_file(&arglog).ok();
+        let (mut handle, _rx) =
+            MpvHandle::spawn("/tmp/not-a-real-song.flac", dir.join("local.sock")).expect("spawn");
+        let local = read_args();
+        handle.kill();
+        std::env::remove_var("MPV_BIN");
+        std::env::remove_var("MPV_ARGLOG");
+        assert!(
+            !local.contains("--cache=yes"),
+            "local playback should not be cached:\n{local}"
+        );
+        assert!(
+            local.contains("--audio-buffer=0.4"),
+            "local audio buffer missing:\n{local}"
         );
         std::fs::remove_dir_all(&dir).ok();
     }

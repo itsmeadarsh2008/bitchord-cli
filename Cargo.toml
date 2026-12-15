@@ -26,10 +26,11 @@ walkdir = "2"
 rand = "0.8"
 ytmapi-rs = { version = "0.4", features = ["reqwest", "rustls"] }
 rusty_ytdl = "0.7"
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time"] }
 image = { version = "0.25.6", default-features = false, features = ["jpeg", "png"] }
 ratatui-image = { version = "12", default-features = false, features = ["crossterm", "image-defaults"] }
 icy_sixel = "0.5"
+zbus = "4.4.0"
 
 [profile.release]
 opt-level = 3

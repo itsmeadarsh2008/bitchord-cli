@@ -88,6 +88,58 @@ pub fn decode_art(bytes: &[u8], cols: usize, rows: usize) -> Option<ArtImage> {
     grid_image(&decode_image(bytes)?, cols, rows)
 }
 
+/// Downsample a half-block pixel grid to a `cols` × `rows` cell
+/// thumbnail, one `(top, bottom)` color pair per cell in row-major
+/// order. Every source pixel belongs to exactly one cell half, so the
+/// thumbnail covers the whole cover and each cell's halves are
+/// vertically adjacent — unlike point-sampling, which pairs distant
+/// rows and reads as interlaced noise at tiny sizes.
+pub fn thumb_cells(grid: &ArtImage, cols: usize, rows: usize) -> Vec<((u8, u8, u8), (u8, u8, u8))> {
+    if cols == 0 || rows == 0 || grid.cols == 0 {
+        return Vec::new();
+    }
+    let (fw, ph) = (grid.cols, grid.pixels.len() / grid.cols.max(1));
+    if ph == 0 {
+        return Vec::new();
+    }
+    let avg = |x0: usize, x1: usize, y0: usize, y1: usize| -> (u8, u8, u8) {
+        let (mut r, mut g, mut b, mut n) = (0u32, 0u32, 0u32, 0u32);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let (pr, pg, pb) = grid.pixel(x.min(fw - 1), y.min(ph - 1));
+                r += pr as u32;
+                g += pg as u32;
+                b += pb as u32;
+                n += 1;
+            }
+        }
+        if n == 0 {
+            let (pr, pg, pb) = grid.pixel(x0.min(fw - 1), y0.min(ph - 1));
+            return (pr, pg, pb);
+        }
+        ((r / n) as u8, (g / n) as u8, (b / n) as u8)
+    };
+    let mut out = Vec::with_capacity(cols * rows);
+    for cy in 0..rows {
+        // Cell row covers pixel band [y0, y1); the top half takes its
+        // upper part, the bottom half its lower part.
+        let y0 = cy * ph / rows;
+        let y1 = ((cy + 1) * ph / rows).max(y0 + 1);
+        let mid = y0 + (y1 - y0) / 2;
+        for cx in 0..cols {
+            let x0 = cx * fw / cols;
+            let x1 = ((cx + 1) * fw / cols).max(x0 + 1);
+            let top = if mid > y0 {
+                avg(x0, x1, y0, mid)
+            } else {
+                avg(x0, x1, y0, y0 + 1)
+            };
+            out.push((top, avg(x0, x1, mid, y1)));
+        }
+    }
+    out
+}
+
 /// A cover encoded for the Sixel protocol, sized to a cell box.
 #[derive(Debug, Clone)]
 pub struct SixelImage {
@@ -141,18 +193,43 @@ pub fn encode_sixel(
     )
     .ok()?;
 
-    let mut plain = String::with_capacity(sixel.len() + 64);
+    let mut plain = erase_box(cols, rows);
+    plain.reserve(sixel.len());
+    plain.push_str(&sixel);
+    let data = wrap_tmux(plain, is_tmux);
+    Some(SixelImage { data, cols, rows })
+}
+
+/// Erase-only payload for a `cols` × `rows` cell box: the cursor-safe
+/// clear [`encode_sixel`] erases with before drawing, without the DCS.
+/// Rows whose cover is not decoded yet still need their old pixels
+/// erased when a thumbnail overlay scrolled away.
+pub fn sixel_clear(cols: u16, rows: u16, is_tmux: bool) -> Option<SixelImage> {
+    if cols == 0 || rows == 0 {
+        return None;
+    }
+    let data = wrap_tmux(erase_box(cols, rows), is_tmux);
+    Some(SixelImage { data, cols, rows })
+}
+
+/// ECH-clear a `cols` × `rows` box and return the cursor to its
+/// top-left cell: ECH does not move the cursor, and the down/up moves
+/// net to zero, so following output lands exactly at the rect origin.
+fn erase_box(cols: u16, rows: u16) -> String {
+    let mut plain = String::with_capacity(64);
     for _ in 0..rows {
         plain.push_str(&format!("\x1b[{cols}X\x1b[1B"));
     }
     plain.push_str(&format!("\x1b[{rows}A"));
-    plain.push_str(&sixel);
-    let data = if is_tmux {
+    plain
+}
+
+fn wrap_tmux(plain: String, is_tmux: bool) -> String {
+    if is_tmux {
         format!("\x1bPtmux;{}\x1b\\", plain.replace('\x1b', "\x1b\x1b"))
     } else {
         plain
-    };
-    Some(SixelImage { data, cols, rows })
+    }
 }
 
 enum ArtState {
@@ -460,5 +537,66 @@ mod tests {
     fn rejects_garbage_and_empty_grids() {
         assert!(decode_art(b"not an image", 4, 2).is_none());
         assert!(decode_art(b"", 4, 2).is_none());
+    }
+
+    fn banded_grid() -> ArtImage {
+        // 32 cols x 32 pixel rows: red on top, blue below.
+        let (cols, rows) = (32usize, 16usize);
+        let mut pixels = Vec::with_capacity(cols * rows * 2);
+        for y in 0..rows * 2 {
+            for _ in 0..cols {
+                pixels.push(if y < rows { (255, 0, 0) } else { (0, 0, 255) });
+            }
+        }
+        ArtImage { cols, rows, pixels }
+    }
+
+    #[test]
+    fn thumb_cells_keep_halves_adjacent_and_covering() {
+        // Library rows: 6 wide, 2 tall over the 32x32 grid.
+        let cells = thumb_cells(&banded_grid(), 6, 2);
+        assert_eq!(cells.len(), 12);
+        for (top, bottom) in cells.iter().take(6) {
+            assert_eq!((*top, *bottom), ((255, 0, 0), (255, 0, 0)));
+        }
+        for (top, bottom) in cells.iter().skip(6) {
+            assert_eq!((*top, *bottom), ((0, 0, 255), (0, 0, 255)));
+        }
+        // Catalog rows: 9 wide, 3 tall.
+        let cells = thumb_cells(&banded_grid(), 9, 3);
+        assert_eq!(cells.len(), 27);
+        for (top, bottom) in cells.iter().take(9) {
+            assert_eq!((*top, *bottom), ((255, 0, 0), (255, 0, 0)));
+        }
+        for (top, bottom) in cells.iter().skip(18) {
+            assert_eq!((*top, *bottom), ((0, 0, 255), (0, 0, 255)));
+        }
+    }
+
+    #[test]
+    fn thumb_cells_average_bands_instead_of_point_sampling() {
+        // Vertical gradient: pixel row y has grey value y*8.
+        let (cols, rows) = (32usize, 16usize);
+        let mut pixels = Vec::with_capacity(cols * rows * 2);
+        for y in 0..rows * 2 {
+            for _ in 0..cols {
+                pixels.push((y as u8 * 8, y as u8 * 8, y as u8 * 8));
+            }
+        }
+        let grid = ArtImage { cols, rows, pixels };
+        let cells = thumb_cells(&grid, 8, 2);
+        assert_eq!(cells.len(), 16);
+        // Row 0 covers pixel rows 0..16: top ~= avg(0..8)*8, bottom ~= avg(8..16)*8.
+        for ((tr, _, _), (br, _, _)) in cells.iter().take(8) {
+            assert!((*tr as i16 - 28).abs() <= 1, "top {tr}");
+            assert!((*br as i16 - 92).abs() <= 1, "bottom {br}");
+        }
+        // Row 1 covers pixel rows 16..32.
+        for ((tr, _, _), (br, _, _)) in cells.iter().skip(8) {
+            assert!((*tr as i16 - 156).abs() <= 1, "top {tr}");
+            assert!((*br as i16 - 220).abs() <= 1, "bottom {br}");
+        }
+        assert!(thumb_cells(&grid, 0, 2).is_empty());
+        assert!(thumb_cells(&grid, 8, 0).is_empty());
     }
 }
